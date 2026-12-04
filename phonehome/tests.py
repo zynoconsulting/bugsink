@@ -2,7 +2,6 @@ import json
 from datetime import timedelta
 from unittest.mock import patch
 
-from django.test import TestCase
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.urls import reverse
@@ -17,7 +16,7 @@ from .tasks import _make_message_body, _validate_remote_messages, send_if_due
 User = get_user_model()
 
 
-class PhoneHomeTests(TestCase):
+class PhoneHomeTests(TransactionTestCase):
 
     def test_make_message_body(self):
         # simple "does not crash" test (at least tests the various database getter code paths don't crash)
@@ -79,6 +78,10 @@ class RemoteMessagesTestCase(TransactionTestCase):
             "id": "security-2026-001",
             "applies_until_version": "9999.0.0",
             "parts": [{"text": "Upgrade again."}],
+        }, {
+            "id": "new-message",
+            "applies_until_version": "",
+            "parts": [{"text": "Another notice."}],
         }]
         post.return_value.json.return_value = {"messages": remote_messages}
         self.remote_message.silenced = True
@@ -97,6 +100,7 @@ class RemoteMessagesTestCase(TransactionTestCase):
         self.assertTrue(self.remote_message.active)
         self.assertTrue(self.remote_message.silenced)
         self.assertFalse(old_message.active)
+        self.assertEqual(RemoteMessage.objects.get(key="new-message").parts.get().text, "Another notice.")
         self.assertIsNotNone(OutboundMessage.objects.get().sent_at)
 
     @override_bugsink_settings(PHONEHOME=True)

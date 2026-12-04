@@ -24,10 +24,12 @@ from django.views import debug
 
 from snappea.settings import get_settings as get_snappea_settings
 
+from bugsink.query_checks import ignore_n_plus_one
 from bugsink.version import __version__
 from bugsink.decorators import login_exempt
 from bugsink.app_settings import get_settings as get_bugsink_settings
 from bugsink.decorators import atomic_for_request_method
+from bugsink.transaction import durable_atomic
 from bugsink.timed_sqlite_backend.base import different_runtime_limit
 from bugsink.utils import is_safe_next_url
 
@@ -65,6 +67,7 @@ def _exception_for_error_page(exception):
 
 
 @phone_home
+@durable_atomic()
 def home(request):
     accepted_projects = request.user.project_set.filter(projectmembership__accepted=True).distinct()
     if accepted_projects.count() == 1:
@@ -210,7 +213,9 @@ def counts(request):
                     count_model.delay(app_label, model.__name__)
 
                     try:
-                        cached = CachedModelCount.objects.get(app_label=app_label, model_name=model.__name__)
+                        # This diagnostic falls back to one cached count per table when counting times out.
+                        with ignore_n_plus_one():
+                            cached = CachedModelCount.objects.get(app_label=app_label, model_name=model.__name__)
                         counts[app_label][model.__name__] = AnnotatedCount(cached.count, cached.last_updated)
                     except CachedModelCount.DoesNotExist:
                         counts[app_label][model.__name__] = AnnotatedCount("too many; count scheduled in snappea", None)

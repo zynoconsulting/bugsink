@@ -3,28 +3,29 @@ import pprint
 import re
 import zlib  # intentionally uses C-zlib to test compatibility with the Rust codec
 import zlib_rust
+from zlib_rust.gzip import GzipFile
 import brotli_rs as brotli
 
 from unittest import TestCase as RegularTestCase
 from unittest.mock import patch
-from django.test import TestCase as DjangoTestCase
 from django.test import SimpleTestCase
 from django.test import override_settings
 from django.core.exceptions import SuspiciousOperation
 from django.core import mail
 from django.contrib.auth import get_user_model
 from django.test.utils import CaptureQueriesContext
-from django.db import connection
+from django.db import connection, transaction, IntegrityError
+from snappea.settings import get_settings as get_snappea_settings
 from .wsgi import allowed_hosts_error_message
 
 from .test_utils import TransactionTestCase25251 as TransactionTestCase
-from .transaction import immediate_atomic
+from .transaction import durable_atomic, immediate_atomic, immediate_semaphores, get_stat
 from .volume_based_condition import VolumeBasedCondition
 from .utils import email_backend_delivers_mail, send_rendered_email
 from .streams import (
     compress_with_zlib, GeneratorReader, DEFAULT_CHUNK_SIZE, WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE,
     MaxDataReader, MaxLengthExceeded,
-    MaxDataWriter, zlib_generator, brotli_generator, BrotliError, ZlibStreamWriter)
+    copy_stream_limited, MaxDataWriter, zlib_generator, brotli_generator, BrotliError, ZlibStreamWriter)
 
 User = get_user_model()
 
@@ -105,6 +106,25 @@ class SendRenderedEmailTestCase(SimpleTestCase):
 
 
 class StreamsTestCase(RegularTestCase):
+
+    def test_copy_gzip_stream_across_input_and_output_boundaries(self):
+        payload = b"x" * DEFAULT_CHUNK_SIZE
+        compressor = zlib.compressobj(wbits=WBITS_PARAM_FOR_GZIP)
+        first = compressor.compress(payload) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        last = compressor.compress(b"end") + compressor.flush()
+
+        class ShortReader(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell() < len(first):
+                    size = min(size, len(first) - self.tell())
+                return super().read(size)
+
+        output = io.BytesIO()
+        with GzipFile(fileobj=ShortReader(first + last), mode="rb") as source:
+            copied = copy_stream_limited(source, output, max_bytes=len(payload) + 3)
+
+        self.assertEqual(copied, len(payload) + 3)
+        self.assertEqual(output.getvalue(), payload + b"end")
 
     def test_compress_decompress_gzip(self):
         with open(__file__, 'rb') as f:
@@ -303,7 +323,7 @@ class StreamsTestCase(RegularTestCase):
 
 
 @override_settings(DEBUG_CSRF=True)
-class CSRFViewsTestCase(DjangoTestCase):
+class CSRFViewsTestCase(TransactionTestCase):
 
     """
     Notes on (in)completeness of tests:
@@ -544,14 +564,14 @@ class SetRemoteAddrMiddlewareTestCase(RegularTestCase):
             SetRemoteAddrMiddleware.parse_x_forwarded_for("123.123.123.123,1.2.3.4")
 
 
-class ContentEncodingCheckMiddlewareTestCase(DjangoTestCase):
+class ContentEncodingCheckMiddlewareTestCase(TransactionTestCase):
 
     def test_speak_brotli_with_arbitrary_view_fails(self):
         response = self.client.post("/", headers={"Content-Encoding": "br"})
         self.assertTrue(b"Content-Encoding handling is not supported for endpoint `home`" in response.content)
 
 
-class AllowedHostsMsgTestCase(DjangoTestCase):
+class AllowedHostsMsgTestCase(TransactionTestCase):
 
     def test_allowed_hosts_error_message(self):
         self.maxDiff = None
@@ -596,6 +616,131 @@ class AllowedHostsMsgTestCase(DjangoTestCase):
 
 
 class TestAtomicTransactions(TransactionTestCase):
+
+    def test_commit_callback_can_start_another_write_transaction(self):
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks the SQLite write semaphore")
+
+        def create_from_callback():
+            acquired = immediate_semaphores["default"].acquire(blocking=False)
+            if acquired:
+                immediate_semaphores["default"].release()
+            self.assertTrue(acquired, "Commit callback still holds the write semaphore")
+            self.assertTrue(User.objects.filter(username="outer").exists())
+            with immediate_atomic():
+                User.objects.create(username="callback")
+
+        with patch.dict(get_snappea_settings(), TASK_ALWAYS_EAGER=False):
+            with immediate_atomic():
+                User.objects.create(username="outer")
+                transaction.on_commit(create_from_callback)
+
+        self.assertTrue(User.objects.filter(username="callback").exists())
+
+    def test_eager_mode_holds_write_semaphore_during_transaction(self):
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks the SQLite write semaphore")
+
+        with patch.dict(get_snappea_settings(), TASK_ALWAYS_EAGER=True):
+            with immediate_atomic():
+                acquired = immediate_semaphores["default"].acquire(blocking=False)
+                if acquired:
+                    immediate_semaphores["default"].release()
+                self.assertFalse(acquired)
+
+    def test_transaction_time_excludes_commit_callback(self):
+        before = get_stat("immediate_transaction")
+        with patch("bugsink.transaction.time.time", return_value=100) as clock:
+            with immediate_atomic():
+                transaction.on_commit(lambda: setattr(clock, "return_value", 110))
+
+        self.assertEqual(0, get_stat("immediate_transaction") - before)
+
+    def test_rolled_back_transaction_does_not_run_callbacks(self):
+        callbacks = []
+        with self.assertRaisesMessage(ValueError, "Abort transaction"):
+            with immediate_atomic():
+                User.objects.create(username="rolled_back")
+                transaction.on_commit(lambda: callbacks.append("rolled_back"))
+                raise ValueError("Abort transaction")
+
+        with immediate_atomic():
+            User.objects.create(username="committed")
+            transaction.on_commit(lambda: callbacks.append("committed"))
+
+        self.assertEqual(["committed"], callbacks)
+        self.assertFalse(User.objects.filter(username="rolled_back").exists())
+
+    def test_failed_commit_discards_callbacks_and_releases_semaphore(self):
+        # This tests failure during commit, rather than an exception in the transaction body:
+        # SQLite defers the foreign-key check until commit.
+        callbacks = []
+        with self.assertRaises(IntegrityError):
+            with immediate_atomic():
+                User.groups.through.objects.create(user_id=-1, group_id=-1)
+                transaction.on_commit(lambda: callbacks.append("failed"))
+
+        with immediate_atomic():
+            User.objects.create(username="committed")
+            transaction.on_commit(lambda: callbacks.append("committed"))
+
+        self.assertEqual(["committed"], callbacks)
+
+    def test_commit_callback_runs_when_transaction_exit_fails_after_commit(self):
+        seen = []
+
+        def fail_recording_transaction_time(using, stat, took):
+            # ImmediateAtomic records its timing after Django has committed.
+            if stat == "immediate_transaction":
+                raise ValueError("Exit failed after commit")
+
+        with patch("bugsink.transaction.inc_stat", side_effect=fail_recording_transaction_time):
+            with self.assertRaisesMessage(ValueError, "Exit failed after commit"):
+                with immediate_atomic():
+                    user_id = User.objects.create(username="committed").pk
+                    transaction.on_commit(lambda: seen.append(User.objects.filter(pk=user_id).exists()))
+
+        with immediate_atomic():
+            deleted, _ = User.objects.filter(pk=user_id).delete()
+
+        self.assertEqual(1, deleted)
+        self.assertEqual([True], seen)
+
+    def test_failing_commit_callback_preserves_read_transaction_mode(self):
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks SQLite transaction modes")
+
+        def fail_on_commit():
+            raise ValueError("Commit callback failed")
+
+        with self.assertRaisesMessage(ValueError, "Commit callback failed"):
+            with immediate_atomic():
+                User.objects.create(username="committed")
+                transaction.on_commit(fail_on_commit)
+
+        with CaptureQueriesContext(connection) as queries_context:
+            with durable_atomic():
+                self.assertTrue(User.objects.filter(username="committed").exists())
+
+        self.assertEqual(["BEGIN"], [q["sql"] for q in queries_context if q["sql"].startswith("BEGIN")])
+
+    def test_failed_write_entry_does_not_make_later_reads_take_the_write_lock(self):
+        # Regression test: ImmediateAtomic left SQLite's BEGIN method patched when entering the transaction failed.
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks SQLite transaction modes")
+
+        with durable_atomic():
+            with self.assertRaisesMessage(RuntimeError, "cannot be nested"):
+                with immediate_atomic():  # this will raise an exception because it is nested
+                    pass
+
+        # Start a separate read transaction on the same connection after handling the exception.
+        with CaptureQueriesContext(connection) as queries:
+            with durable_atomic():
+                User.objects.count()
+
+        # Before the fix, the failed entry left BEGIN patched to BEGIN IMMEDIATE, taking the write lock here.
+        self.assertEqual("BEGIN", queries[0]["sql"])
 
     def test_only_if_needed(self):
         with CaptureQueriesContext(connection) as queries_context:

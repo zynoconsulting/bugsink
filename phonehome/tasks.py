@@ -10,9 +10,10 @@ from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.db import connection
 
-from bugsink.transaction import durable_atomic, immediate_atomic
+from bugsink.transaction import durable_atomic, immediate_atomic, assert_outside_immediate_atomic
 from bugsink.version import __version__
 from bugsink.app_settings import get_settings
+from bugsink.query_checks import ignore_n_plus_one
 
 from snappea.decorators import shared_task
 from snappea.settings import get_settings as get_snappea_settings
@@ -69,14 +70,16 @@ def send_if_due():
         if remote_messages is not None:
             RemoteMessage.objects.update(active=False)
             for position, remote_message in enumerate(remote_messages):
-                stored_message, _ = RemoteMessage.objects.update_or_create(
-                    key=remote_message["id"],
-                    defaults={
-                        "applies_until_version": remote_message["applies_until_version"],
-                        "position": position,
-                        "active": True,
-                    },
-                )
+                # We control these notices, fetched at most hourly; a huge list would be a self-DoS.
+                with ignore_n_plus_one():
+                    stored_message, _ = RemoteMessage.objects.update_or_create(
+                        key=remote_message["id"],
+                        defaults={
+                            "applies_until_version": remote_message["applies_until_version"],
+                            "position": position,
+                            "active": True,
+                        },
+                    )
                 stored_message.parts.all().delete()
                 RemoteMessagePart.objects.bulk_create([
                     RemoteMessagePart(
@@ -140,6 +143,8 @@ def _make_message_body():
 
 
 def _send_message(message):
+    assert_outside_immediate_atomic()
+
     url = "https://www.bugsink.com/phonehome/v1/"
 
     def post(timeout):

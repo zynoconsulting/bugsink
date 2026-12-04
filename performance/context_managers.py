@@ -8,10 +8,15 @@ from django.db import connection
 class QueryCounter:
     def __init__(self):
         self.count = 0
+        self.duration = 0
 
     def __call__(self, execute, sql, params, many, context):
         self.count += 1
-        return execute(sql, params, many, context)
+        t0 = time.perf_counter()
+        try:
+            return execute(sql, params, many, context)
+        finally:
+            self.duration += time.perf_counter() - t0
 
 
 @contextmanager
@@ -47,18 +52,3 @@ def time_and_query_count():
         finally:
             result.took = (time.time() - t0) * 1000
             result.count = query_counter.count
-
-
-class Time:
-    def __init__(self):
-        self.took = None
-
-
-@contextmanager
-def time_it():
-    result = Time()
-    t0 = time.time()
-    try:
-        yield result
-    finally:
-        result.took = (time.time() - t0) * 1000

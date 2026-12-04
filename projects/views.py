@@ -2,7 +2,7 @@ import json
 from datetime import timedelta
 
 from django.shortcuts import get_object_or_404, redirect, render
-from django.db import models
+from django.db import models, transaction
 from django.http import Http404, HttpResponseRedirect, JsonResponse
 from django.core.exceptions import PermissionDenied
 from django.contrib.auth import get_user_model
@@ -12,6 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.http import require_GET
+from django.views.decorators.debug import sensitive_post_parameters
 
 from users.models import EmailVerification
 from teams.models import TeamMembership, Team, TeamRole
@@ -19,7 +20,7 @@ from teams.models import TeamMembership, Team, TeamRole
 from bugsink.app_settings import get_settings, CB_ANYBODY, CB_MEMBERS, CB_ADMINS
 from bugsink.decorators import login_exempt, atomic_for_request_method
 from bugsink.invite_links import email_not_sent_invite_link_notice, manual_invite_link_notice
-from bugsink.transaction import immediate_atomic
+from bugsink.transaction import delay_on_commit, immediate_atomic
 from bugsink.utils import assert_, email_backend_delivers_mail
 
 from alerts.models import MessagingServiceConfig, get_alert_service_backend_class, get_alert_service_kind_choices
@@ -148,7 +149,7 @@ def project_list(request, ownership_filter=None):
     })
 
 
-@atomic_for_request_method
+@immediate_atomic()  # GET can create the initial Single Team, so it needs a write transaction too.
 def project_new(request):
     if not user_can_create_project(request.user):
         raise PermissionDenied("You need to be a team admin to create a project")
@@ -261,12 +262,12 @@ def _render_project_members(request, project, invite_link_notice=None):
 def _send_project_invite_email(user, project_pk):
     """Send an email to a user inviting them to a project; (for new users this includes the email-verification link)"""
     if user.is_active:
-        send_project_invite_email.delay(user.email, project_pk)
+        delay_on_commit(send_project_invite_email, user.email, project_pk)
     else:
         # this happens for new (in this view) users, but also for users who have been invited before but have
         # not yet accepted the invite. In the latter case, we just send a fresh email
         verification = EmailVerification.objects.create(user=user, email=user.username)
-        send_project_invite_email_new_user.delay(user.email, project_pk, verification.token)
+        delay_on_commit(send_project_invite_email_new_user, user.email, project_pk, verification.token)
 
 
 def _create_project_invite_link(user, project_pk, create_account_setup_link):
@@ -310,12 +311,17 @@ def project_members_invite(request, project_pk):
             user, user_created = User.objects.get_or_create(
                 email=email, defaults={'username': email, 'is_active': False})
 
+            was_deactivated = user.is_deactivated
+            if was_deactivated:
+                user.is_deactivated = False
+                user.save(update_fields=["is_deactivated"])
+
             if email_backend_delivers_mail():
                 _send_project_invite_email(user, project_pk)
                 invite_link = None
             else:
                 invite_link = _create_project_invite_link(
-                    user, project_pk, create_account_setup_link=user_created)
+                    user, project_pk, create_account_setup_link=user_created or was_deactivated)
 
             _, membership_created = ProjectMembership.objects.get_or_create(project=project, user=user, defaults={
                 'role': form.cleaned_data['role'],
@@ -404,26 +410,30 @@ def project_member_settings(request, project_pk, user_pk):
     })
 
 
-@atomic_for_request_method
+@immediate_atomic()
 @login_exempt  # no login is required, the token is what identifies the user
 def project_members_accept_new_user(request, project_pk, token):
     # There is a lot of overlap with the email-verification flow here; security-wise we make the same assumptions as we
     # do over there, namely: access to email implies control over the account. This is also the reason we reuse that
     # app's `EmailVerification` model.
 
-    # clean up expired tokens; doing this on every request is just fine, it saves us from having to run a cron
-    # job-like thing
-    EmailVerification.objects.filter(
-        created_at__lt=timezone.now() - timedelta(
-            seconds=get_settings().USER_REGISTRATION_VERIFY_EMAIL_EXPIRY)).delete()
+    cutoff = timezone.now() - timedelta(seconds=get_settings().USER_REGISTRATION_VERIFY_EMAIL_EXPIRY)
+    if request.method == 'POST':
+        # clean up expired tokens; doing this on POST requests is just fine, it saves us from having to run a cron
+        # job-like thing
+        EmailVerification.objects.filter(created_at__lt=cutoff).delete()
 
     try:
-        verification = EmailVerification.objects.get(token=token)
+        verification = EmailVerification.objects.get(
+            token=token, email=models.F("user__username"), created_at__gte=cutoff)
     except EmailVerification.DoesNotExist:
         # good enough (though a special page might be prettier)
         raise Http404("Invalid or expired token")
 
     user = verification.user
+    if user.is_deactivated:
+        raise Http404("This account has been deactivated.")
+
     if not user.has_usable_password() or not user.is_active:
         # NOTE: we make the had assumption here that users without a password can self-upgrade to become users with a
         # password. In the future (e.g. LDAP) this may not be what we want, and we'll have to implement a separate field
@@ -444,6 +454,7 @@ def project_members_accept_new_user(request, project_pk, token):
     # you've clicked on is for a different user than the one you're logged in as.
     if request.user.is_authenticated and request.user != user:
         logout(request)
+        return redirect(reverse("login"))  # not perfect (not to the accept page) but at least not so confusing
 
     # In this case, we clean up the no-longer-required verification object (we make somewhat of an exception to the
     # "don't change stuff on GET" rule, because it's immaterial here).
@@ -527,7 +538,7 @@ def project_alerts_setup(request, project_pk):
         elif action == "test":
             service = MessagingServiceConfig.objects.get(project=project_pk, id=service_id)
             service_backend = service.get_backend()
-            service_backend.send_test_message()
+            transaction.on_commit(service_backend.send_test_message)
             messages.success(
                 request, "Test message sent; check the configured service to see if it arrived.")
 
@@ -537,6 +548,7 @@ def project_alerts_setup(request, project_pk):
     })
 
 
+@sensitive_post_parameters("webhook_url", "bot_token")
 def project_messaging_service_add(request, project_pk):
     project = Project.objects.get(id=project_pk, is_deleted=False)
     _check_project_admin(project, request.user)
@@ -574,6 +586,7 @@ def project_messaging_service_add(request, project_pk):
     })
 
 
+@sensitive_post_parameters("webhook_url", "bot_token")
 def project_messaging_service_edit(request, project_pk, service_pk):
     project = Project.objects.get(id=project_pk, is_deleted=False)
     _check_project_admin(project, request.user)

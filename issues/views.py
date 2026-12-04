@@ -27,7 +27,7 @@ from events.models import Event
 from events.sparklines import get_issue_event_sparkline, get_issue_list_event_sparklines
 from events.ua_stuff import get_contexts_enriched_with_ua
 
-from projects.models import ProjectMembership, get_issue_accessible_project_ids
+from projects.models import Project, ProjectMembership, get_issue_accessible_project_ids
 from tags.search import (
     search_issues, search_events, search_events_optimized, get_environments, filter_issues_by_environment)
 from theme.templatetags.issues import timestamp_with_millis
@@ -71,27 +71,7 @@ ISSUE_LIST_SORTS = {
 }
 
 
-class EagerPaginator(Paginator):
-    # Eager meaning non-lazy; this is a paginator that doesn't postpone the query (implicit in object_list) until the
-    # last moment (i.e. when the page is actually rendered). Prompted by the following unhappy combination of facts:
-    # * failure in evaluation in the object_list (in my case interrupt, but since this is DB-related: could be anything)
-    # * usage of sentry_sdk (when dogfooding)
-    # * sentry_sdk's serializer sees a Sequence (Page is a subclass of that) and proceeds accordingly ("fancily")
-    # * evaluating the qs and putting it in a list (caching) is in Page.__getitem__ only
-    # together, this means that sentry_sdk's serializer will again try to evaulate the QS, right after (and because),
-    # this failed, in an attempt to serialize local vars. When that happens: again. Etc.
-    #
-    # I'm blaming Django, btw: if you implement Sequence, don't do database stuff to get elements.
-    #
-    # On the now-removed lazyness: when you generate a page, you're going to display it, so just do that right away.
-
-    def _get_page(self, *args, **kwargs):
-        object_list = args[0]
-        object_list = list(object_list)
-        return Page(object_list, *(args[1:]), **kwargs)
-
-
-class KnownCountPaginator(EagerPaginator):
+class KnownCountPaginator(Paginator):
     """optimization: we know the total count of the queryset, so we can avoid a count() query"""
     # see also: bugsink/api_pagination.py for an alternative approach
 
@@ -117,7 +97,7 @@ class UncountablePage(Page):
         return (self.paginator.per_page * (self.number - 1)) + len(self.object_list)
 
 
-class UncountablePaginator(EagerPaginator):
+class UncountablePaginator(Paginator):
     """optimization: counting is too expensive; to be used in a template w/o .count and .last"""
     # see also: bugsink/api_pagination.py for an alternative approach
 
@@ -235,7 +215,7 @@ def _get_issue_list_sort(request):
 def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
     sort = _get_issue_list_sort(request)
     issue_list = _filter_issue_list_by_state(
-        Issue.objects.filter(project=project, is_deleted=False),
+        project.issue_set.filter(is_deleted=False),
         state_filter,
     ).order_by(*ISSUE_LIST_SORTS[sort])
 
@@ -282,8 +262,11 @@ def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
 
 def _global_issue_list_pt_2(request, accessible_project_ids, state_filter, unapplied_issue_ids):
     sort = _get_issue_list_sort(request)
+    requested_project_ids = request.GET.getlist("project")
+    selected_project_ids = [pid for pid in accessible_project_ids if str(pid) in requested_project_ids]
     issue_list = _filter_issue_list_by_state(
-        Issue.objects.filter(project_id__in=accessible_project_ids, is_deleted=False),
+        Issue.objects.filter(
+            project_id__in=selected_project_ids if requested_project_ids else accessible_project_ids, is_deleted=False),
         state_filter,
     ).select_related("project").order_by(*ISSUE_LIST_SORTS[sort])
 
@@ -318,9 +301,14 @@ def _global_issue_list_pt_2(request, accessible_project_ids, state_filter, unapp
         "environment": environment,
         "environments": environments,
         "page_obj": page_obj,
+        "projects": Project.objects.filter(id__in=accessible_project_ids).order_by("name"),
+        "selected_project_ids": selected_project_ids,
+        "requested_project_ids": requested_project_ids,
+        "project_filter_unavailable": bool(requested_project_ids) and not selected_project_ids,
     })
 
 
+@durable_atomic()
 def event_by_id(request, event_pk):
     # a view that allows to link straight to an event by (internal or external) id. This comes with the cost of a bunch
     # more queries and a Http redirect when actually visited, but [a] for internal id, it has the advantage of not
@@ -355,7 +343,7 @@ def _handle_post(request, issue):
     # resolve an issue for a specific release, and while you where thinking about that, it occurred for that
     # release. In that case it will probably stand out that your buttons don't become greyed out, and that the
     # dropdown no longer functions. already-true-vbc-unmute may be another exception to this rule.
-    return HttpResponseRedirect(request.path)
+    return HttpResponseRedirect(request.get_full_path())
 
 
 def _get_event(qs, issue, event_pk, digest_order, nav, bounds):

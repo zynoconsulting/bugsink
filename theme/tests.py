@@ -14,8 +14,17 @@ from tags.search import parse_query
 from .templatetags.issues import (
     _pygmentize_lines as actual_pygmentize_lines, format_var, pygmentize, timestamp_with_millis)
 from .templatetags.tag_search import _tag_clause, tag_drilldown
+from .templatetags.issue_navigation import global_issue_list_url
 
 User = get_user_model()
+
+
+class IssueNavigationTests(RegularTestCase):
+    def test_return_link_only_accepts_global_issue_lists(self):
+        self.assertEqual("/issues/all/?project=1&project=2", global_issue_list_url("/issues/all/?project=1&project=2"))
+        for url in ("", "https://example.org/issues/", "//example.org/issues/", "/accounts/logout/", "/issues/1/"):
+            with self.subTest(url=url):
+                self.assertEqual("", global_issue_list_url(url))
 
 
 class TestPygmentizeLineLineCountHandling(RegularTestCase):
@@ -248,8 +257,7 @@ class TagDrilldownTest(RegularTestCase):
 class NavigationLinksTestCase(TransactionTestCase):
     """Tests for navigation links in base.html template."""
 
-    def test_superuser_sees_admin_and_normal_links(self):
-        """Superusers should see all links in the navigation."""
+    def test_superuser_sees_users_link(self):
         superuser = User.objects.create_superuser(username='admin', password='admin', email='admin@test.com')
         self.client.force_login(superuser)
 
@@ -261,9 +269,7 @@ class NavigationLinksTestCase(TransactionTestCase):
         self.assertContains(response, '/api/canonical/0/schema/swagger-ui/')
         self.assertContains(response, 'OpenAPI')
 
-        # Admin only
-        self.assertContains(response, '/admin/')
-        self.assertContains(response, 'Admin')
+        self.assertNotContains(response, '/admin/')
         self.assertContains(response, '/users/')
         self.assertContains(response, 'Users')
         self.assertContains(response, '/bsmain/auth_tokens/')
@@ -284,9 +290,6 @@ class NavigationLinksTestCase(TransactionTestCase):
         self.assertContains(response, '/bsmain/auth_tokens/')
         self.assertContains(response, 'Tokens')
 
-        # Admin only. Not visible
-        self.assertNotContains(response, '/admin/')
-        self.assertNotContains(response, 'Admin')
         self.assertNotContains(response, '/users/')
         self.assertNotContains(response, 'Users')
 
@@ -301,9 +304,6 @@ class NavigationLinksTestCase(TransactionTestCase):
         self.assertNotContains(response, '/api/canonical/0/schema/swagger-ui/')
         self.assertNotContains(response, 'OpenAPI')
 
-        # Admin only. Not visible
-        self.assertNotContains(response, '/admin/')
-        self.assertNotContains(response, 'Admin')
         self.assertNotContains(response, '/users/')
         self.assertNotContains(response, 'Users')
         self.assertNotContains(response, '/bsmain/auth_tokens/')

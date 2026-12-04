@@ -12,7 +12,7 @@ from bugsink.transaction import immediate_atomic
 from issues.models import Issue
 from snappea.decorators import shared_task
 
-from .base import BaseWebhookBackend
+from .base import BaseWebhookBackend, load_service_config
 from .webhook_security import validate_webhook_url
 
 MASKED = "[MASKED]"
@@ -101,13 +101,16 @@ def _safe_html(text):
     return html.escape(text)
 
 
-def _store_failure_info(service_config_id, exception, response=None, bot_token=None):
+def _store_failure_info(service_config_id, settings_used, exception, response=None, bot_token=None):
     """Store failure information in the MessagingServiceConfig with immediate_atomic"""
     from alerts.models import MessagingServiceConfig
 
     with immediate_atomic(only_if_needed=True):
         try:
             config = MessagingServiceConfig.objects.get(id=service_config_id)
+            # Ignore results from settings that changed while the message was being sent.
+            if json.loads(config.config) != settings_used:
+                return
 
             error_message = str(exception)
             if bot_token:
@@ -144,13 +147,16 @@ def _store_failure_info(service_config_id, exception, response=None, bot_token=N
             pass
 
 
-def _store_success_info(service_config_id):
+def _store_success_info(service_config_id, settings_used):
     """Clear failure information on successful operation"""
     from alerts.models import MessagingServiceConfig
 
     with immediate_atomic(only_if_needed=True):
         try:
             config = MessagingServiceConfig.objects.get(id=service_config_id)
+            # Ignore results from settings that changed while the message was being sent.
+            if json.loads(config.config) != settings_used:
+                return
             config.clear_failure_status()
             config.save()
         except MessagingServiceConfig.DoesNotExist:
@@ -189,8 +195,16 @@ def _build_alert_message(issue, alert_reason, issue_url, unmute_reason=None, mil
 
 @shared_task
 def telegram_backend_send_test_message(
-    webhook_url, bot_token, chat_id, project_name, display_name, service_config_id, message_thread_id=None
+    project_name, display_name, service_config_id
 ):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return  # the service was removed after this task was queued
+    bot_token = config["bot_token"]
+    chat_id = config["chat_id"]
+    message_thread_id = config.get("message_thread_id")
+    webhook_url = _build_webhook_url(bot_token)
+
     data = {
         "chat_id": chat_id,
         "text": _build_test_message(project_name, display_name),
@@ -209,30 +223,33 @@ def telegram_backend_send_test_message(
 
         result.raise_for_status()
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, "response", None)
-        _store_failure_info(service_config_id, e, response, bot_token)
+        _store_failure_info(service_config_id, config, e, response, bot_token)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e, bot_token=bot_token)
+        _store_failure_info(service_config_id, config, e, bot_token=bot_token)
 
 
 @shared_task
 def telegram_backend_send_alert(
-    webhook_url,
-    bot_token,
-    chat_id,
     issue_id,
     state_description,
     alert_article,
     alert_reason,
     service_config_id,
     unmute_reason=None,
-    message_thread_id=None,
     milestone_reason=None,
     environment=None,
 ):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return  # the service was removed after this task was queued
+    bot_token = config["bot_token"]
+    chat_id = config["chat_id"]
+    message_thread_id = config.get("message_thread_id")
+    webhook_url = _build_webhook_url(bot_token)
 
     issue = Issue.objects.get(id=issue_id)
 
@@ -258,13 +275,13 @@ def telegram_backend_send_alert(
 
         result.raise_for_status()
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, "response", None)
-        _store_failure_info(service_config_id, e, response, bot_token)
+        _store_failure_info(service_config_id, config, e, response, bot_token)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e, bot_token=bot_token)
+        _store_failure_info(service_config_id, config, e, bot_token=bot_token)
 
 
 class TelegramBackend(BaseWebhookBackend):
@@ -276,30 +293,18 @@ class TelegramBackend(BaseWebhookBackend):
         return TelegramConfigForm
 
     def send_test_message(self):
-        config = json.loads(self.service_config.config)
-        bot_token = config["bot_token"]
         telegram_backend_send_test_message.delay(
-            _build_webhook_url(bot_token),
-            bot_token,
-            config["chat_id"],
             self.service_config.project.name,
             self.service_config.display_name,
             self.service_config.id,
-            message_thread_id=config.get("message_thread_id"),
         )
 
     def send_alert(self, issue_id, state_description, alert_article, alert_reason, **kwargs):
-        config = json.loads(self.service_config.config)
-        bot_token = config["bot_token"]
         telegram_backend_send_alert.delay(
-            _build_webhook_url(bot_token),
-            bot_token,
-            config["chat_id"],
             issue_id,
             state_description,
             alert_article,
             alert_reason,
             self.service_config.id,
-            message_thread_id=config.get("message_thread_id"),
             **kwargs,
         )

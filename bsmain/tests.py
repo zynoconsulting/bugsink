@@ -1,11 +1,13 @@
 from contextlib import redirect_stdout
 from datetime import timedelta
 from io import StringIO
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.core.checks import run_checks
 from django.core.management import call_command
+from django.db import connection
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.operations.base import OperationCategory
 from django.test import SimpleTestCase, override_settings
@@ -25,6 +27,8 @@ User = get_user_model()
 class MigrationShapeTestCase(SimpleTestCase):
     # Because of what a migration is we can't go back in time and retroactively fix these so we'll just document them.
     known_bad_mixed_data_schema_migrations = {
+        # Required singleton setup in the initial schema.
+        ("bsmain", "0006_c_squashed_main"),
         ("issues", "0024_turningpoint_project_alter_not_null"),
         ("phonehome", "0001_b_squashed_initial"),
         ("projects", "0017_project_issue_count"),
@@ -65,6 +69,40 @@ class MigrationShapeTestCase(SimpleTestCase):
         )
 
         return has_data_operation and has_schema_operation
+
+
+class MigrationOrderingTestCase(SimpleTestCase):
+    historical_tail = ("users", "0006_deactivate_existing_users")
+
+    def test_main_migrations_have_one_execution_order(self):
+        loader = MigrationLoader(None)
+        main = {key for key in loader.graph.nodes if key[0] in settings.BUGSINK_APPS and key[0] != "snappea"}
+        ordered = sorted(main, key=lambda key: len(loader.graph.forwards_plan(key)))
+        for previous, current in zip(ordered, ordered[1:]):
+            self.assertIn(previous, loader.graph.nodes[current].dependencies,
+                          f"{current} must depend on the preceding main migration {previous}")
+
+    def test_partial_squash_keeps_one_bsmain_leaf(self):
+        loader = MigrationLoader(None, replace_migrations=False)
+        squash = loader.disk_migrations[("bsmain", "0006_c_squashed_main")]
+        applied = {key: None for key in squash.replaces if key not in {
+            ("users", "0005_user_is_deactivated"), ("users", "0006_deactivate_existing_users"),
+        }}
+
+        with patch("django.db.migrations.recorder.MigrationRecorder.applied_migrations", return_value=applied):
+            loader = MigrationLoader(connection)
+
+        self.assertEqual({}, loader.detect_conflicts())
+        plan = loader.graph.forwards_plan(("bsmain", "0009_normalize_debug_ids"))
+        self.assertIn(("alerts", "0005_messagingserviceconfig_environment"), plan)
+        self.assertIn(("projects", "0020_project_alert_on_volume_milestone"), plan)
+
+    def test_new_main_migrations_live_in_bsmain(self):
+        loader = MigrationLoader(None, replace_migrations=False)
+        historical = set(loader.graph.forwards_plan(self.historical_tail))
+        unexpected = {key for key in loader.disk_migrations if key not in historical
+                      and key[0] in settings.BUGSINK_APPS and key[0] not in {"bsmain", "snappea"}}
+        self.assertEqual(set(), unexpected, "New main-database migrations belong in bsmain")
 
 
 class SystemChecksTestCase(SimpleTestCase):

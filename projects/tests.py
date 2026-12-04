@@ -46,6 +46,57 @@ class ProjectInviteLinkTestCase(TransactionTestCase):
             project=self.project, user=self.admin, role=ProjectRole.ADMIN, accepted=True)
         self.client.force_login(self.admin)
 
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.dummy.EmailBackend")
+    def test_deactivated_user_can_be_invited_back_without_old_access(self):
+        user = User.objects.create_user(
+            username="returning-project-member@example.com", email="returning-project-member@example.com",
+            password="old-password", is_superuser=True, is_staff=True)
+        old_team = Team.objects.create(name="Old team")
+        old_project = Project.objects.create(name="Old project", team=old_team)
+        TeamMembership.objects.create(team=old_team, user=user, role=TeamRole.ADMIN, accepted=True)
+        ProjectMembership.objects.create(project=old_project, user=user, role=ProjectRole.ADMIN, accepted=True)
+        old_verification = EmailVerification.objects.create(user=user, email=user.email)
+        old_token = AuthToken.objects.create(user=user, is_user_bound=True, projects_read=True)
+        user.deactivate()
+
+        response = self.client.post(reverse("project_members_invite", kwargs={"project_pk": self.project.pk}), {
+            "email": user.email, "role": ProjectRole.MEMBER, "action": "invite",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        verification = EmailVerification.objects.get(user=user)
+        self.assertContains(response, reverse("project_members_accept_new_user", kwargs={
+            "project_pk": self.project.pk, "token": verification.token,
+        }))
+        self.client.logout()
+        response = self.client.get(reverse("project_members_accept_new_user", kwargs={
+            "project_pk": self.project.pk, "token": verification.token,
+        }))
+        self.assertEqual(response.status_code, 302)
+        response = self.client.get(response["Location"], follow=True)
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post(response.request["PATH_INFO"], {
+            "new_password1": "NewSecurePassw0rd!", "new_password2": "NewSecurePassw0rd!",
+        })
+        self.assertEqual(response.status_code, 302)
+        response = self.client.post(reverse("project_members_accept", kwargs={"project_pk": self.project.pk}), {
+            "action": "accept",
+        })
+        self.assertEqual(response.status_code, 302)
+        user.refresh_from_db()
+        self.assertTrue(user.is_active)
+        self.assertFalse(user.is_deactivated)
+        self.assertFalse(user.is_superuser)
+        self.assertFalse(user.is_staff)
+        self.assertTrue(user.check_password("NewSecurePassw0rd!"))
+        self.assertFalse(TeamMembership.objects.filter(user=user).exists())
+        membership = ProjectMembership.objects.get(user=user)
+        self.assertEqual(membership.project, self.project)
+        self.assertEqual(membership.role, ProjectRole.MEMBER)
+        self.assertTrue(membership.accepted)
+        self.assertFalse(EmailVerification.objects.filter(pk=old_verification.pk).exists())
+        self.assertFalse(AuthToken.objects.filter(pk=old_token.pk).exists())
+
     def test_expired_new_user_invite_token_is_rejected(self):
         user = User.objects.create_user(
             username="expired-project-invite@example.com",
@@ -345,6 +396,36 @@ class ProjectDeletionTestCase(TransactionTestCase):
 
 class ProjectFormTestCase(TransactionTestCase):
 
+    def test_first_single_team_project_form_creates_the_team(self):
+        user = User.objects.create_superuser(username="admin@example.com")
+        self.client.force_login(user)
+
+        get_settings()
+        with override_bugsink_settings(SINGLE_TEAM=True):
+            response = self.client.get(reverse("project_new"))
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("Single Team", Team.objects.get().name)
+        self.assertContains(response, "Single Team")
+
+    def test_repository_url_can_be_saved_and_cleared(self):
+        project = Project.objects.create(name="Core")
+        for repository_url in ["https://github.com/example/core.git", "git@github.com:example/core.git", ""]:
+            form = ProjectForm(
+                data={
+                    "name": project.name,
+                    "repository_url": repository_url,
+                    "visibility": project.visibility,
+                    "retention_max_event_count": project.retention_max_event_count,
+                    "grouping_mechanism": project.grouping_mechanism,
+                },
+                instance=project,
+            )
+            self.assertTrue(form.is_valid(), form.errors)
+            form.save()
+            project.refresh_from_db()
+            self.assertEqual(project.repository_url, repository_url)
+
     def test_slug_is_read_only_on_edit(self):
         # Slug is exposed on the edit form for visibility but must not be editable: it's part of the issue's short
         # identifier, so changing it would break external references.
@@ -594,6 +675,21 @@ class ProjectScopedActionTestCase(TransactionTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(MessagingServiceConfig.objects.filter(id=other_service.id).exists())
+
+    @patch("alerts.service_backends.webhook_security._resolve_ip_addresses", return_value={"162.159.135.232"})
+    @patch("alerts.service_backends.base.post_pinned")
+    def test_alert_service_sends_test_message(self, mock_post, mock_resolve):
+        service = MessagingServiceConfig.objects.create(
+            project=self.project, kind="discord", display_name="Alerts",
+            config=json.dumps({"webhook_url": "https://discord.com/api/webhooks/test"}),
+        )
+
+        response = self.client.post(reverse("project_alerts_setup", args=[self.project.id]), {
+            "action": f"test:{service.id}",
+        })
+
+        self.assertContains(response, "Test message sent")
+        mock_post.assert_called_once()
 
     @patch("alerts.service_backends.webhook_security._resolve_ip_addresses", return_value={"162.159.135.232"})
     def test_add_and_edit_alert_service(self, mock_resolve):

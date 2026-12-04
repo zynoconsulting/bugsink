@@ -1,6 +1,5 @@
 from django.conf import settings
 
-from django.contrib import admin
 from django.urls import include, path
 from django.contrib.auth import views as auth_views
 from django.views.generic import RedirectView, TemplateView
@@ -20,6 +19,7 @@ from files.views import chunk_upload, artifact_bundle_assemble, difs_assemble, a
 from bugsink.decorators import login_exempt
 from bugsink.permissions import IsAuthTokenAuthenticated
 
+from alerts.api_views import MessagingServiceViewSet
 from events.api_views import EventViewSet
 from issues.api_views import IssueCommentViewSet, IssueHistoryViewSet, IssueViewSet
 from projects.api_views import ProjectViewSet
@@ -29,11 +29,6 @@ from teams.api_views import TeamViewSet
 from .views import home, trigger_error, favicon, settings_view, silence_email_system_warning, counts, health_check_ready
 from .views import silence_remote_message
 from .debug_views import csrf_debug
-
-
-admin.site.site_header = get_settings().SITE_TITLE
-admin.site.site_title = get_settings().SITE_TITLE
-admin.site.index_title = "Admin"  # everyone calls this the "admin" anyway. Let's set the title accordingly.
 
 
 class CanonicalAPIRootView(routers.APIRootView):
@@ -46,6 +41,7 @@ api_router.register(r'events', EventViewSet)
 api_router.register(r'issue-comments', IssueCommentViewSet, basename='issue-comment')
 api_router.register(r'issue-history', IssueHistoryViewSet, basename='issue-history')
 api_router.register(r'issues', IssueViewSet)
+api_router.register(r'messaging-services', MessagingServiceViewSet, basename='messaging-service')
 api_router.register(r'projects', ProjectViewSet)
 api_router.register(r'releases', ReleaseViewSet)
 api_router.register(r'teams', TeamViewSet)
@@ -114,8 +110,6 @@ for urlconf_module in get_settings().EXTRA_URLCONF_MODULES:
     urlpatterns.append(path("", include(urlconf_module)))
 
 urlpatterns += [
-    path('admin/', admin.site.urls),
-
     path('silence-email-system-warning/', silence_email_system_warning, name='silence_email_system_warning'),
     path(
         'silence-remote-message/<slug:message_id>/',
