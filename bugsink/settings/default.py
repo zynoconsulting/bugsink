@@ -29,6 +29,8 @@ else:
 # Used for reporting / debugging purposes. The default docker conf template overrides this accordingly.
 IS_DOCKER = False
 
+TEST_RUNNER = "bugsink.test_runner.TransactionTestRunner"
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -55,7 +57,6 @@ X_FORWARDED_FOR_PROXY_COUNT = 0
 ALLOWED_HOSTS = ["*"]
 
 INSTALLED_APPS = [
-    'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
@@ -64,7 +65,6 @@ INSTALLED_APPS = [
     'django.contrib.humanize',
 
     'tailwind',  # As currently set up, this is also needed in production (templatetags)
-    'admin_auto_filters',
     'rest_framework',
     'drf_spectacular',
     'drf_spectacular_sidecar',  # this brings the swagger-ui
@@ -101,6 +101,7 @@ SPECTACULAR_SETTINGS = {
         {"bearerAuth": []}
     ],
     "ENUM_NAME_OVERRIDES": {
+        "MessagingServiceKindEnum": "alerts.models.get_alert_service_kind_choices",
         "GroupingKeyMechanismEnum": "issues.grouping_mechanisms.GROUPING_CHOICES",
         "GroupingMechanismEnum": "issues.grouping_mechanisms.GROUPING_MECHANISM_CHOICES",
         "TeamVisibilityEnum": ["joinable", "discoverable", "hidden"],
@@ -136,6 +137,7 @@ BUGSINK_APPS = [
 INSTALLED_APPS += BUGSINK_APPS
 
 AUTH_USER_MODEL = "users.User"
+SESSION_ENGINE = "bugsink.session_backend"
 
 TAILWIND_APP_NAME = 'theme'
 
@@ -154,9 +156,8 @@ MIDDLEWARE = [
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'verbose_csrf_middleware.CsrfViewMiddleware',
-    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'bugsink.middleware.AuthenticationMiddleware',
 
-    'bugsink.middleware.AdminRequiresSettingMiddleware',
     'bugsink.middleware.LoginRequiredMiddleware',
 
     # note on ordering: we need request.user, so after AuthenticationMiddleware; and we're not tied to "before

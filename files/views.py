@@ -3,7 +3,7 @@ from hashlib import sha1
 from zlib_rust.gzip import GzipFile
 from io import BytesIO
 import logging
-from uuid import UUID
+import symalot
 
 from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -20,6 +20,8 @@ from bugsink.api_capabilities import required_capability
 from bugsink.api_authorization import enforce_project_boundness, enforce_user_boundness_for_project
 from bugsink.authentication import get_token_for_authentication
 from bugsink.transaction import durable_atomic, immediate_atomic, delay_on_commit
+from bugsink.query_checks import ignore_n_plus_one
+from bugsink.utils import assert_
 from bugsink.streams import handle_request_content_encoding, copy_stream_limited, MaxLengthExceeded
 from projects.models import Project
 
@@ -32,6 +34,7 @@ logger = logging.getLogger("bugsink.api")
 _KIBIBYTE = 1024
 _MEBIBYTE = 1024 * _KIBIBYTE
 CHUNK_UPLOAD_SIZE = 2 * _MEBIBYTE
+CHUNKS_PER_REQUEST = 1
 PROJECT_REQUIRED_MESSAGE = (
     "Starting with Bugsink 2.2.0, sourcemap uploads must name existing Bugsink project slugs. "
     "Use sentry-cli --project <project-slug>."
@@ -39,16 +42,17 @@ PROJECT_REQUIRED_MESSAGE = (
 
 
 def get_chunk_upload_settings(request, organization_slug):
-    # Sentry / Sentry-CLI has a whole bunch of logic surrounding URLs, which I do not understand and which presumably
-    # doesn't make it past Bugsink's cost/benefit-analysis. feature-completeness. For now, we just return our own URL
-    # which seems to "just work". If we ever want to go down this path :
+    # Sentry / Sentry-CLI has a whole bunch of logic surrounding URLs. Replicating all of that doesn't make it past
+    # Bugsink's cost/benefit-analysis. We return an absolute URL because some upload clients require it (#612).
+    # UPLOAD_BASE_URL explicitly selects a different address when upload clients cannot reach BASE_URL.
     #
     # https://github.com/getsentry/sentry/pull/7095/files <= upload-url-prefix: introduced, but rationale not explained
     #
     # 2 more starting points for the whole "relative" idea
     # * https://github.com/getsentry/sentry-cli/issues/839
     # * https://github.com/getsentry/sentry/pull/29347
-    url = get_settings().BASE_URL + "/api/0/organizations/" + organization_slug + "/chunk-upload/"
+    base_url = get_settings().UPLOAD_BASE_URL or get_settings().BASE_URL
+    url = base_url + "/api/0/organizations/" + organization_slug + "/chunk-upload/"
 
     return JsonResponse({
         "url": url,
@@ -76,7 +80,7 @@ def get_chunk_upload_settings(request, organization_slug):
         # distinguish between chunkSize and maxRequestSize yet, so I'd rather keep them synced for easier reasoning.
         # Current codebase has been observed to work just fine with it though (tested w/ chunkSize=32 and
         # chunksPerRequest=100 and seeing sentry-cli do a single request with many small chunks).
-        "chunksPerRequest": 1,
+        "chunksPerRequest": CHUNKS_PER_REQUEST,
 
         "hashAlgorithm": "sha1",
         "compression": ["gzip"],
@@ -193,7 +197,6 @@ def get_and_renew_available_chunk_checksums(checksums):
 def chunk_upload(request, organization_slug):
     # Bugsink has a single-organization model; we simply ignore organization_slug
     # Chunks are projectless until assembly, so project boundness is enforced only when a project is supplied there.
-    # NOTE: we don't check against chunkSize, maxRequestSize and chunksPerRequest (yet), we expect the CLI to behave.
     if request.auth_token.is_user_bound and request.auth_token.is_project_bound:
         enforce_user_boundness_for_project(
             request.auth_token,
@@ -205,10 +208,18 @@ def chunk_upload(request, organization_slug):
         # a GET at this endpoint returns a dict of settings that the CLI takes into account when uploading
         return get_chunk_upload_settings(request, organization_slug)
 
+    assert_(CHUNKS_PER_REQUEST == 1, "The upload handler processes at most one chunk.")
+    plain_chunks = request.FILES.getlist("file")
+    gzip_chunks = request.FILES.getlist("file_gzip")
+    chunk_count = len(plain_chunks) + len(gzip_chunks)
+    if chunk_count > CHUNKS_PER_REQUEST:
+        return JsonResponse({"error": f"Too many chunks; chunksPerRequest is {CHUNKS_PER_REQUEST}."}, status=413)
+
     # POST: upload (full-size) "chunks" and store them as Chunk objects; file.name whould be the sha1 of the content.
     try:
         # "file" and "file_gzip" are both possible multi-value keys for uploading (with associated semantics each)
-        for chunk in request.FILES.getlist("file"):
+        if plain_chunks:
+            chunk = plain_chunks[0]
             output_stream = BytesIO()
             copy_stream_limited(
                 chunk,
@@ -225,7 +236,8 @@ def chunk_upload(request, organization_slug):
 
             create_chunk(chunk.name, data)
 
-        for chunk in request.FILES.getlist("file_gzip"):
+        elif gzip_chunks:
+            chunk = gzip_chunks[0]
             output_stream = BytesIO()
             with GzipFile(fileobj=chunk, mode="rb") as gzip_stream:
                 copy_stream_limited(
@@ -263,9 +275,11 @@ def artifact_bundle_assemble(request, organization_slug):
         logger.warning("Rejected artifact bundle: project slug is missing or does not match an existing project.")
         return JsonResponse({"error": error}, status=400)
 
-    for project in projects:
-        enforce_project_boundness(request.auth_token, project)
-        enforce_user_boundness_for_project(request.auth_token, "debug-files:upload", project)
+    # Deferred per-project authorization queries: K3 in bugsink/query_check_notes.md.
+    with ignore_n_plus_one():
+        for project in projects:
+            enforce_project_boundness(request.auth_token, project)
+            enforce_user_boundness_for_project(request.auth_token, "debug-files:upload", project)
 
     # sentry-cli >= 3.x calls this endpoint before uploading chunks (to learn which ones are missing), then uploads
     # only the missing chunks, and then polls this endpoint again. We must return the actual missing chunks; returning
@@ -283,14 +297,16 @@ def artifact_bundle_assemble(request, organization_slug):
         ).delete()
         assemblies = []
         new_project_ids = []
-        for project in projects:
-            assembly, created = ArtifactBundleAssembly.objects.get_or_create(
-                project=project,
-                checksum=checksum,
-            )
-            assemblies.append(assembly)
-            if created:
-                new_project_ids.append(project.id)
+        # Deferred per-project assembly lookups: K2 in bugsink/query_check_notes.md.
+        with ignore_n_plus_one():
+            for project in projects:
+                assembly, created = ArtifactBundleAssembly.objects.get_or_create(
+                    project=project,
+                    checksum=checksum,
+                )
+                assemblies.append(assembly)
+                if created:
+                    new_project_ids.append(project.id)
 
         if new_project_ids:
             delay_on_commit(assemble_artifact_bundle, checksum, chunk_checksums, new_project_ids)
@@ -326,7 +342,7 @@ def difs_assemble(request, organization_slug, project_slug):
     try:
         # TODO : .get implies "no debug_id", but in that case it's useless
         debug_ids = {
-            checksum: UUID(info["debug_id"]) if info.get("debug_id") is not None else None
+            checksum: symalot.normalize_debug_id(info["debug_id"]) if info.get("debug_id") is not None else None
             for checksum, info in data.items()
         }
     except (ValueError, TypeError, AttributeError):
@@ -381,9 +397,12 @@ def difs_assemble(request, organization_slug, project_slug):
                 continue
 
         if assembly is None:
+            # If a post-commit .delay() raises, later callbacks in that commit are skipped.
+            # Commit per file so those skipped calls can't leave other files marked as assembling.
             with immediate_atomic():
-                assembly, created = DifAssembly.objects.get_or_create(
-                    project=project, checksum=file_checksum, debug_id=debug_id)
+                with ignore_n_plus_one():
+                    assembly, created = DifAssembly.objects.get_or_create(
+                        project=project, checksum=file_checksum, debug_id=debug_id)
                 if created:
                     delay_on_commit(assemble_dif, assembly.pk, file_chunks, file_info["name"])
 

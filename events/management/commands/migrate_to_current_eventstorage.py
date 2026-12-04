@@ -4,6 +4,7 @@ from django.db.utils import OperationalError
 
 import signal
 
+from bugsink.decorators import restore_sigint_handler
 from bugsink.transaction import immediate_atomic
 
 from events.storage_registry import get_write_storage, get_storage
@@ -21,6 +22,7 @@ class Command(BaseCommand):
 
     help = """'Migrate' event data storage to the currently configured USE_FOR_WRITE"""
 
+    @restore_sigint_handler
     def handle(self, *args, **options):
         self.stopped = False
 
@@ -57,6 +59,8 @@ class Command(BaseCommand):
                     else:
                         with current_storage.open(event.id, 'r') as source:
                             source_data = source.read()
+                        # A failed batch can roll back DB changes but leave events pointing at deleted source files.
+                        # The typical migration moves data out of the DB, where rollback preserves the source.
                         current_storage.delete(event.id)
 
                     if target_storage is None:

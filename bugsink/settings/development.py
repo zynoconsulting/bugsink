@@ -26,6 +26,7 @@ if os.getenv("DB", "sqlite") == "mysql":
         'NAME': 'bugsink',
         'USER': os.environ["DB_USER"],
         'PASSWORD': os.environ["DB_PASSWORD"],
+        'HOST': os.getenv("DB_HOST", ""),
     }
 
 elif os.getenv("DB", "sqlite") == "postgres":
@@ -95,10 +96,6 @@ BUGSINK = {
 
     "BASE_URL": "http://bugsink:8000",  # no trailing slash
     "SITE_TITLE": "Bugsink",  # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
-
-    # undocumented feature: this enables the admin interface. I'm not sure where the admin will fit in the final
-    # version, so that's why it's not documented.
-    "USE_ADMIN": True,
 
     # In development, I want to be able to upload broken events, so I can test their downstream rendering/processing.
     # Has the added benefit that the integration tests can run (event_samples repo contains broken events).

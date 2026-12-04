@@ -12,7 +12,7 @@ from bugsink.app_settings import get_settings
 from bugsink.transaction import immediate_atomic
 
 from issues.models import Issue
-from .base import BaseWebhookBackend
+from .base import BaseWebhookBackend, load_service_config
 from .webhook_security import validate_webhook_url
 
 
@@ -51,13 +51,16 @@ def _safe_markdown(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("*", "\\*").replace("_", "\\_")
 
 
-def _store_failure_info(service_config_id, exception, response=None):
+def _store_failure_info(service_config_id, settings_used, exception, response=None):
     """Store failure information in the MessagingServiceConfig with immediate_atomic"""
     from alerts.models import MessagingServiceConfig
 
     with immediate_atomic(only_if_needed=True):
         try:
             config = MessagingServiceConfig.objects.get(id=service_config_id)
+            # Ignore results from settings that changed while the message was being sent.
+            if json.loads(config.config) != settings_used:
+                return
 
             config.last_failure_timestamp = timezone.now()
             config.last_failure_error_type = type(exception).__name__
@@ -86,13 +89,16 @@ def _store_failure_info(service_config_id, exception, response=None):
             pass
 
 
-def _store_success_info(service_config_id):
+def _store_success_info(service_config_id, settings_used):
     """Clear failure information on successful operation"""
     from alerts.models import MessagingServiceConfig
 
     with immediate_atomic(only_if_needed=True):
         try:
             config = MessagingServiceConfig.objects.get(id=service_config_id)
+            # Ignore results from settings that changed while the message was being sent.
+            if json.loads(config.config) != settings_used:
+                return
             config.clear_failure_status()
             config.save()
         except MessagingServiceConfig.DoesNotExist:
@@ -136,7 +142,12 @@ def _build_test_data(project_name, display_name):
 
 
 @shared_task
-def slack_backend_send_test_message(webhook_url, project_name, display_name, service_config_id):
+def slack_backend_send_test_message(project_name, display_name, service_config_id):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return
+    webhook_url = config["webhook_url"]
+
     data = _build_test_data(project_name, display_name)
 
     try:
@@ -148,13 +159,13 @@ def slack_backend_send_test_message(webhook_url, project_name, display_name, ser
 
         result.raise_for_status()
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, 'response', None)
-        _store_failure_info(service_config_id, e, response)
+        _store_failure_info(service_config_id, config, e, response)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e)
+        _store_failure_info(service_config_id, config, e)
 
 
 def _build_alert_data(issue, alert_reason, unmute_reason=None, milestone_reason=None, environment=None):
@@ -221,8 +232,12 @@ def _build_alert_data(issue, alert_reason, unmute_reason=None, milestone_reason=
 
 @shared_task
 def slack_backend_send_alert(
-        webhook_url, issue_id, state_description, alert_article, alert_reason, service_config_id, unmute_reason=None,
+        issue_id, state_description, alert_article, alert_reason, service_config_id, unmute_reason=None,
         milestone_reason=None, environment=None):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return
+    webhook_url = config["webhook_url"]
 
     issue = Issue.objects.get(id=issue_id)
     data = _build_alert_data(issue, alert_reason, unmute_reason, milestone_reason, environment)
@@ -236,13 +251,13 @@ def slack_backend_send_alert(
 
         result.raise_for_status()
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, 'response', None)
-        _store_failure_info(service_config_id, e, response)
+        _store_failure_info(service_config_id, config, e, response)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e)
+        _store_failure_info(service_config_id, config, e)
 
 
 class SlackBackend(BaseWebhookBackend):
@@ -254,18 +269,14 @@ class SlackBackend(BaseWebhookBackend):
         return SlackConfigForm
 
     def send_test_message(self):
-        config = json.loads(self.service_config.config)
         slack_backend_send_test_message.delay(
-            config["webhook_url"],
             self.service_config.project.name,
             self.service_config.display_name,
             self.service_config.id,
         )
 
     def send_alert(self, issue_id, state_description, alert_article, alert_reason, **kwargs):
-        config = json.loads(self.service_config.config)
         slack_backend_send_alert.delay(
-            config["webhook_url"],
             issue_id,
             state_description,
             alert_article,
@@ -317,7 +328,8 @@ class SlackBotConfigForm(forms.Form):
         return super().clean()
 
 
-def _post_as_bot(data, channel_id, service_config_id):
+def _post_as_bot(data, config, service_config_id):
+    channel_id = config["channel_id"]
     # The token is read here rather than passed in as a task argument: task arguments are stored in the snappea queue
     # database, and a bot token has no business being there.
     token = get_settings().SLACK_BOT_TOKEN
@@ -342,28 +354,34 @@ def _post_as_bot(data, channel_id, service_config_id):
         if not answer.get("ok"):
             raise ValueError("Slack said: %s" % answer.get("error", "(no error given)"))
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, 'response', None)
-        _store_failure_info(service_config_id, e, response)
+        _store_failure_info(service_config_id, config, e, response)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e)
+        _store_failure_info(service_config_id, config, e)
 
 
 @shared_task
-def slackbot_backend_send_test_message(channel_id, project_name, display_name, service_config_id):
-    _post_as_bot(_build_test_data(project_name, display_name), channel_id, service_config_id)
+def slackbot_backend_send_test_message(project_name, display_name, service_config_id):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return
+    _post_as_bot(_build_test_data(project_name, display_name), config, service_config_id)
 
 
 @shared_task
 def slackbot_backend_send_alert(
-        channel_id, issue_id, state_description, alert_article, alert_reason, service_config_id, unmute_reason=None,
+        issue_id, state_description, alert_article, alert_reason, service_config_id, unmute_reason=None,
         milestone_reason=None, environment=None):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return
 
     issue = Issue.objects.get(id=issue_id)
     data = _build_alert_data(issue, alert_reason, unmute_reason, milestone_reason, environment)
-    _post_as_bot(data, channel_id, service_config_id)
+    _post_as_bot(data, config, service_config_id)
 
 
 class SlackBotBackend(BaseWebhookBackend):
@@ -375,18 +393,14 @@ class SlackBotBackend(BaseWebhookBackend):
         return SlackBotConfigForm
 
     def send_test_message(self):
-        config = json.loads(self.service_config.config)
         slackbot_backend_send_test_message.delay(
-            config["channel_id"],
             self.service_config.project.name,
             self.service_config.display_name,
             self.service_config.id,
         )
 
     def send_alert(self, issue_id, state_description, alert_article, alert_reason, **kwargs):
-        config = json.loads(self.service_config.config)
         slackbot_backend_send_alert.delay(
-            config["channel_id"],
             issue_id,
             state_description,
             alert_article,

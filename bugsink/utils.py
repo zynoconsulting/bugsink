@@ -13,6 +13,7 @@ from django.db.models import ForeignKey, F
 
 # imported here to avoid breakage on conf scripts which depend on these 3 utils to be part of .utils (backwards compat)
 from .conf_utils import deduce_allowed_hosts, deduce_script_name, eat_your_own_dogfood  # noqa: F401
+from .transaction import assert_outside_immediate_atomic
 
 # alias for the random module that is explicitly used in "non-cryptographic" contexts; this is a utility to avoid false
 # positives in (bandit) security scans that complain about the use of `random`; by flagging a use as "non-cryptographic"
@@ -58,7 +59,9 @@ def sends_email_as_bugsink_but_is_not_hosted_on_bugsink(from_email, allowed_host
     return not any(str(host).strip().lower().lstrip(".").endswith("bugsink.com") for host in allowed_hosts)
 
 
-def send_rendered_email(subject, base_template_name, recipient_list, context=None):
+def send_rendered_email(subject, base_template_name, recipient_list, context=None, *, count_toward_quota=True):
+    assert_outside_immediate_atomic()
+
     from phonehome.models import Installation
 
     # Clean up; Django will do the same: https://github.com/django/django/blob/main/django/core/mail/message.py#L354
@@ -90,7 +93,7 @@ def send_rendered_email(subject, base_template_name, recipient_list, context=Non
         )
         return
 
-    if not Installation.check_and_inc_email_quota(timezone.now()):
+    if count_toward_quota and not Installation.check_and_inc_email_quota(timezone.now()):
         logger.warning(
             "Email quota exceeded; not sending email with subject '%s' to %s",
             subject,

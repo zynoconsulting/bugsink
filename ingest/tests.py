@@ -46,6 +46,7 @@ from bugsink.app_settings import override_settings
 from bugsink.streams import UnclosableBytesIO
 from compat.timestamp import format_timestamp
 from compat.dsn import get_header_value
+from bsmain.models import AuthToken
 from bsmain.management.commands.send_json import Command as SendJsonCommand
 from phonehome.models import Installation
 from files.models import File, FileMetadata
@@ -1154,6 +1155,74 @@ class IngestViewTestCase(TransactionTestCase):
         self.assertEqual(now + relativedelta(months=1), installation.quota_exceeded_until)
         self.assertEqual('["month", 1, 3]', installation.quota_exceeded_reason)
 
+    @override_settings(MAX_EVENTS_PER_5_MINUTES=15_000, MAX_EVENTS_PER_HOUR=15_000)
+    def test_installation_quota_checks_aim_for_five_percent_boundaries(self):
+        now = timezone.now()
+        installation = Installation.objects.get()
+        project = self.quiet_project
+        create_event(project, timestamp=now - datetime.timedelta(days=1), project_digest_order=1)
+        last_event = create_event(project, timestamp=now - datetime.timedelta(minutes=1), project_digest_order=2)
+
+        for limit, existing_count, expected_next_check in [
+            (15_000, 11_850, 12_000),  # approaching 80%
+            (15_000, 11_999, 12_750),  # at 80%, aim for 85%
+            (23, 17, 19),  # 80% of 23 is 18.4: check at event 19
+        ]:
+            with self.subTest(limit=limit, existing_count=existing_count):
+                last_event.project_digest_order = existing_count
+                last_event.save()
+                project.digested_event_count = existing_count
+                project.save()
+                installation.next_quota_check = 0
+                installation.save()
+
+                with override_settings(MAX_EVENTS_PER_MONTH=limit):
+                    self.assertTrue(count_installation_periods_and_act_on_it(installation, now))
+
+                installation.refresh_from_db()
+                self.assertEqual(expected_next_check, installation.next_quota_check)
+                self.assertIsNone(installation.quota_exceeded_until)
+
+    @override_settings(MAX_EVENTS_PER_5_MINUTES=3, MAX_EVENTS_PER_HOUR=15_000, MAX_EVENTS_PER_MONTH=15_000)
+    def test_installation_quota_checks_do_not_skip_a_nearer_short_term_limit(self):
+        now = timezone.now()
+        installation = Installation.objects.get()
+        project = self.quiet_project
+        create_event(project, timestamp=now - datetime.timedelta(seconds=1), project_digest_order=1)
+        project.digested_event_count = 1
+        project.save()
+
+        self.assertTrue(count_installation_periods_and_act_on_it(installation, now))
+
+        installation.refresh_from_db()
+        self.assertEqual(3, installation.next_quota_check)
+        self.assertIsNone(installation.quota_exceeded_until)
+
+    @override_settings(
+        MAX_EVENTS_PER_5_MINUTES=15_000,
+        MAX_EVENTS_PER_HOUR=15_000,
+        MAX_EVENTS_PER_MONTH=15_000,
+        INSTALLATION_QUOTA_CHECK_HOOK="quota.check",
+    )
+    @patch("ingest.digestion.import_string")
+    def test_installation_quota_hook_receives_usage_only_when_recounted(self, import_string):
+        now = timezone.now()
+        installation = Installation.objects.get()
+        project = self.quiet_project
+        create_event(project, timestamp=now - datetime.timedelta(seconds=1), project_digest_order=1)
+        project.digested_event_count = 1
+        project.save()
+
+        count_installation_periods_and_act_on_it(installation, now)
+
+        callback = import_string.return_value
+        callback.assert_any_call(now=now, usage=2, quota=("month", 1, 15_000))
+        self.assertEqual(3, callback.call_count)
+
+        callback.reset_mock()
+        count_installation_periods_and_act_on_it(installation, now)
+        callback.assert_not_called()
+
     def test_ingest_updates_stored_event_counts(self):
         request = self.request_factory.post("/api/1/store/")
         first_hour = datetime.datetime(2026, 6, 14, 12, 34, tzinfo=datetime.timezone.utc)
@@ -1371,6 +1440,33 @@ class IngestViewTestCase(TransactionTestCase):
         self.assertEqual("DisplayError", issue.calculated_type)
         self.assertEqual("display value", issue.calculated_value)
         self.assertEqual("GroupingError + grouping value", Grouping.objects.get().grouping_key)  # proves actual use
+
+
+class DigestInvalidInputTestCase(TransactionTestCase):
+    def test_invalid_event_is_discarded_with_its_minidump(self):
+        project = Project.objects.create(name="test", alert_on_new_issue=False)
+        for payload in [b'{}\\n', b'{"message":"\xff"}', b'null', b'[]']:
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as tempdir, override_settings(INGEST_STORE_BASE_DIR=tempdir):
+                    metadata = {
+                        "event_id": str(uuid.uuid4()),
+                        "ingestion_id": str(uuid.uuid4()),
+                        "project_id": project.id,
+                        "ingested_at": format_timestamp(timezone.now()),
+                        "has_minidump": True,
+                    }
+                    with open(get_filename_for_event_id(metadata["ingestion_id"]), "wb") as f:
+                        f.write(payload)
+                    with open(get_filename_for_event_id(metadata["ingestion_id"], filetype="minidump"), "wb") as f:
+                        f.write(b"unread minidump")
+
+                    with self.assertLogs("bugsink.ingest", level="WARNING") as logs:
+                        digest(metadata["event_id"], metadata)
+
+                    self.assertIn("ValidationError in digest", logs.output[0])
+                    self.assertEqual([], os.listdir(tempdir))
+
+        self.assertEqual(0, Event.objects.count())
 
 
 class DigestQuotaTestCase(TransactionTestCase):
@@ -1686,6 +1782,54 @@ class MinidumpIngestRegressionTestCase(TransactionTestCase):
             merge.assert_called_once()
             self.assertEqual("SIGABRT: Fatal Error: SIGABRT", Event.objects.get().title())
             self.assertEqual([], os.listdir(tempdir))
+
+    def test_windows_minidump_uses_symbols_for_the_matching_pdb_age(self):
+        debug_id = "5a9832e5-2872-41c1-838e-d98914e9b7ff"
+        token = AuthToken.objects.create(debug_files_upload=True)
+        for age, function in (("1", "CrashFunction"), ("2", "OtherRevision")):
+            contents = (
+                f"MODULE windows x86 5A9832E5287241C1838ED98914E9B7FF{age} test_app.pdb\n"
+                f"FILE 0 test_app.cc\nFUNC 4290 20 0 {function}\n4290 20 58 0\n"
+            ).encode()
+            checksum = sha1(contents, usedforsecurity=False).hexdigest()
+            upload = io.BytesIO(contents)
+            upload.name = checksum
+            headers = {"Authorization": f"Bearer {token.token}"}
+            response = self.client.post(
+                "/api/0/organizations/anyorg/chunk-upload/", {"file": upload}, headers=headers)
+            self.assertEqual(200, response.status_code)
+            response = self.client.post(
+                f"/api/0/projects/anyorg/{self.project.slug}/files/difs/assemble/",
+                {checksum: {"name": "test_app.sym", "debug_id": f"{debug_id}-{age}", "chunks": [checksum]}},
+                content_type="application/json", headers=headers,
+            )
+            self.assertEqual(200, response.status_code, response.content)
+            response = self.client.post(
+                f"/api/0/projects/anyorg/{self.project.slug}/files/difs/assemble/",
+                {checksum: {"name": "test_app.sym", "debug_id": f"{debug_id.replace('-', '').upper()}{age}",
+                            "chunks": []}},
+                content_type="application/json", headers=headers,
+            )
+            self.assertEqual(200, response.status_code, response.content)
+            self.assertEqual("ok", response.json()[checksum]["state"])
+
+        filename = os.path.join(os.getenv("SAMPLES_DIR", "../event-samples"), "minidumps", "minidump2.dmp")
+        with tempfile.TemporaryDirectory() as tempdir, override_settings(INGEST_STORE_BASE_DIR=tempdir):
+            with open(filename, "rb") as minidump:
+                response = self.client.post(
+                    f"/api/{self.project.id}/minidump/",
+                    {"upload_file_minidump": minidump},
+                    headers={"X-Sentry-Auth": self.sentry_auth_header},
+                )
+            self.assertEqual(200, response.status_code, response.content)
+            event = Event.objects.get()
+            exception = event.get_parsed_data()["exception"]["values"][0]
+            frame = next(frame for frame in exception["stacktrace"]["frames"]
+                         if frame["instruction_addr"] == "0x40429e")
+            self.assertEqual("CrashFunction", frame["function"])
+            self.assertEqual(58, frame["lineno"])
+            self.assertEqual([], os.listdir(tempdir))
+        self.assertEqual(2, FileMetadata.objects.filter(project=self.project, file_type="dbg").count())
 
     @override_settings(MAX_ATTACHMENT_SIZE=64 * 1024)
     def test_direct_minidump_endpoint_records_debug_file_access(self):
@@ -2144,6 +2288,24 @@ class TestParser(RegularTestCase):
         with self.assertRaises(ParseError) as e:
             header, item = next(items)
         self.assertEqual("Header not JSON", str(e.exception))
+
+    def test_non_object_envelope_headers(self):
+        for headers in (b'[{"message":"probe"}]', b'null', b'1', b'"headers"', b'true'):
+            with self.subTest(headers=headers):
+                parser = StreamingEnvelopeParser(io.BytesIO(headers))
+
+                with self.assertRaises(ParseError) as e:
+                    parser.get_envelope_headers()
+                self.assertEqual("Headers must be a JSON object", str(e.exception))
+
+    def test_non_object_item_headers(self):
+        for headers in (b'[]', b'null'):
+            with self.subTest(headers=headers):
+                parser = StreamingEnvelopeParser(io.BytesIO(b'{}\n' + headers + b'\n{}\n'))
+
+                with self.assertRaises(ParseError) as e:
+                    next(parser.get_items_directly())
+                self.assertEqual("Headers must be a JSON object", str(e.exception))
 
     def test_non_utf8_header(self):
         parser = StreamingEnvelopeParser(io.BytesIO(b"\x8b"))

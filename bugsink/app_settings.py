@@ -25,6 +25,7 @@ _PORT = os.environ.get("PORT", "8000")
 
 DEFAULTS = {
     "BASE_URL": f"http://localhost:{_PORT}",  # no trailing slash
+    "UPLOAD_BASE_URL": None,  # defaults to BASE_URL; override when upload clients need a different address
     "SITE_TITLE": "Bugsink",  # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
 
     # Users, teams, projects
@@ -36,7 +37,7 @@ DEFAULTS = {
 
     "USER_REGISTRATION": CB_MEMBERS,  # who can register new users. default: members, i.e. any user can invite others
     "USER_REGISTRATION_VERIFY_EMAIL": True,
-    "USER_REGISTRATION_VERIFY_EMAIL_EXPIRY": 3 * 24 * 60 * 60,  # 7 days
+    "USER_REGISTRATION_VERIFY_EMAIL_EXPIRY": 3 * 24 * 60 * 60,  # 3 days
 
     # OIDC login: setting OIDC_DISCOVERY_URL (plus client id/secret) turns the login screen into a single "Login with
     # OIDC" button and turns off logging in with a password. Users are matched (by email) against accounts that already
@@ -115,7 +116,6 @@ DEFAULTS = {
     # Security:
     "MINIMIZE_INFORMATION_EXPOSURE": False,
     "PHONEHOME": True,
-    "USE_ADMIN": False,
     # Webhook outbound policy:
     # * open            : allow by default unless denied
     # * allowlist_only  : deny by default unless allow-matched
@@ -131,6 +131,8 @@ DEFAULTS = {
     # Private/undocumented extension API:
     "EXTRA_URLCONF_MODULES": [],
     "SYSTEM_WARNING_PROVIDERS": [],
+    # Called with (now, usage, (period_name, nr_of_periods, quota_limit))
+    "INSTALLATION_QUOTA_CHECK_HOOK": None,
 }
 
 
@@ -158,6 +160,9 @@ def _sanitize(settings):
 
     if settings["BASE_URL"].endswith("/"):
         settings["BASE_URL"] = settings["BASE_URL"][:-1]
+
+    if settings["UPLOAD_BASE_URL"] and settings["UPLOAD_BASE_URL"].endswith("/"):
+        settings["UPLOAD_BASE_URL"] = settings["UPLOAD_BASE_URL"][:-1]
 
     if settings["SINGLE_USER"]:
         # this is implemented as a "hard imply". Pro: 'it just works' even when configurations are half-baked; con: may

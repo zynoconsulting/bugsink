@@ -31,16 +31,21 @@ from bugsink.test_utils import TransactionTestCase25251 as TransactionTestCase
 from bugsink.transaction import immediate_atomic
 from projects.models import Project, ProjectMembership, ProjectRole
 from events.models import Event
+from events.utils import get_sourcemap_images
 from bsmain.models import AuthToken
 from bugsink.moreiterutils import batched
 from bugsink.app_settings import override_settings as bugsink_override_settings
 from bugsink.streams import MaxLengthExceeded
 
-from .models import Chunk, File, FileMetadata, get_file_metadata_for_debug_ids, _binary_to_bytes
+from .models import ArtifactBundleAssembly, Chunk, File, FileMetadata, get_file_metadata_for_debug_ids, _binary_to_bytes
 from .minidump import event_threads_for_process_state
 from .storage_registry import override_object_storages
-from .tasks import assemble_file, create_chunk, create_file_from_local_file, process_artifact_bundle, vacuum_files_sync
-from .views import CHUNK_UPLOAD_SIZE
+from .tasks import (
+    assemble_artifact_bundle, assemble_file, create_chunk, create_file_from_local_file, extract_zip_entry_to_file,
+    find_in_code_debug_ids,
+    process_artifact_bundle, vacuum_files_sync,
+)
+from .views import CHUNK_UPLOAD_SIZE, CHUNKS_PER_REQUEST
 
 
 User = get_user_model()
@@ -356,13 +361,42 @@ class FilesTests(TransactionTestCase):
         self.assertEqual(200, allowed_response.status_code)
 
     def test_chunk_upload_settings_use_real_limits(self):
-        with bugsink_override_settings(MAX_FILE_SIZE=1234):
+        with bugsink_override_settings(MAX_FILE_SIZE=1234, BASE_URL="https://bugsink.example.com"):
             response = self.client.get("/api/0/organizations/anyorg/chunk-upload/", headers=self.token_headers)
 
         self.assertEqual(200, response.status_code)
         self.assertEqual(CHUNK_UPLOAD_SIZE, response.json()["chunkSize"])
         self.assertEqual(CHUNK_UPLOAD_SIZE, response.json()["maxRequestSize"])
+        self.assertEqual(CHUNKS_PER_REQUEST, response.json()["chunksPerRequest"])
         self.assertEqual(1234, response.json()["maxFileSize"])
+        self.assertEqual(
+            "https://bugsink.example.com/api/0/organizations/anyorg/chunk-upload/", response.json()["url"])
+
+    def test_chunk_upload_settings_use_upload_base_url(self):
+        with bugsink_override_settings(
+                BASE_URL="https://bugsink.example.com", UPLOAD_BASE_URL="https://uploads.example.com/bugsink/"):
+            response = self.client.get("/api/0/organizations/anyorg/chunk-upload/", headers=self.token_headers)
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(
+            "https://uploads.example.com/bugsink/api/0/organizations/anyorg/chunk-upload/", response.json()["url"])
+
+    def test_chunk_upload_rejects_excess_chunks_before_storing_any(self):
+        for fields in (("file", "file"), ("file_gzip", "file_gzip"), ("file", "file_gzip")):
+            with self.subTest(fields=fields):
+                uploads = {}
+                for i, field in enumerate(fields):
+                    data = f"chunk {i}".encode()
+                    upload = BytesIO(gzip.compress(data) if field == "file_gzip" else data)
+                    upload.name = sha1(data, usedforsecurity=False).hexdigest()
+                    uploads.setdefault(field, []).append(upload)
+
+                response = self.client.post(
+                    "/api/0/organizations/anyorg/chunk-upload/", uploads, headers=self.token_headers)
+
+                self.assertEqual(413, response.status_code)
+                self.assertIn("chunksPerRequest", response.json()["error"])
+                self.assertFalse(Chunk.objects.exists())
 
     def test_chunk_upload_rejects_plain_chunk_larger_than_advertised(self):
         data = b"x" * (CHUNK_UPLOAD_SIZE + 1)
@@ -477,6 +511,270 @@ class FilesTests(TransactionTestCase):
         data_column = f'{connection.ops.quote_name("files_chunk")}.{connection.ops.quote_name("data")}'
         for query in queries:
             self.assertNotIn(data_column, query["sql"])
+
+    def create_artifact_bundle(self, files):
+        manifest = {"files": {name: metadata for name, (contents, metadata) in files.items()}}
+        bundle = BytesIO()
+        with ZipFile(bundle, "w") as bundle_zip:
+            bundle_zip.writestr("manifest.json", json.dumps(manifest))
+            for name, (contents, metadata) in files.items():
+                bundle_zip.writestr(name, contents)
+        contents = bundle.getvalue()
+        checksum = sha1(contents, usedforsecurity=False).hexdigest()
+        Chunk.objects.create(checksum=checksum, size=len(contents), data=contents)
+        return checksum
+
+    def test_artifact_bundle_does_not_register_files_after_its_project_is_deleted(self):
+        contents = b"example source"
+        checksum = self.create_artifact_bundle({
+            "source.js": (contents, {"type": "source", "headers": {"debug-id": str(uuid4())}}),
+        })
+        ArtifactBundleAssembly.objects.create(project=self.project, checksum=checksum)
+
+        def delete_project_during_extraction(*args, **kwargs):
+            result = extract_zip_entry_to_file(*args, **kwargs)
+            with immediate_atomic():
+                self.project.delete_deferred()
+            return result
+
+        # Leave the project marked for deletion while its cleanup task waits to run.
+        with patch("projects.models.delete_project_deps.delay"):
+            with patch("files.tasks.extract_zip_entry_to_file", delete_project_during_extraction):
+                assemble_artifact_bundle(checksum, [checksum], [self.project.pk])
+
+        self.project.refresh_from_db()
+        self.assertTrue(self.project.is_deleted)
+        self.assertFalse(FileMetadata.objects.filter(project=self.project).exists())
+        self.assertFalse(File.objects.filter(checksum=sha1(contents, usedforsecurity=False).hexdigest()).exists())
+
+    def test_artifact_bundle_still_registers_files_for_projects_not_deleted_during_extraction(self):
+        other_project = Project.objects.create(name="Keep me")
+        contents = b"shared source"
+        debug_id = uuid4()
+        checksum = self.create_artifact_bundle({
+            "source.js": (contents, {"type": "source", "headers": {"debug-id": str(debug_id)}}),
+        })
+        for project in (self.project, other_project):
+            ArtifactBundleAssembly.objects.create(project=project, checksum=checksum)
+
+        def delete_project_during_extraction(*args, **kwargs):
+            result = extract_zip_entry_to_file(*args, **kwargs)
+            with immediate_atomic():
+                self.project.delete_deferred()
+            return result
+
+        with patch("projects.models.delete_project_deps.delay"):
+            with patch("files.tasks.extract_zip_entry_to_file", delete_project_during_extraction):
+                assemble_artifact_bundle(checksum, [checksum], [self.project.pk, other_project.pk])
+
+        metadata = FileMetadata.objects.get(debug_id=debug_id)
+        self.assertEqual(other_project.pk, metadata.project_id)
+        self.assertEqual(contents, metadata.file.get_raw_data())
+        self.assertEqual(
+            "ok", ArtifactBundleAssembly.objects.get(project=other_project, checksum=checksum).state)
+
+    @patch("files.tasks.FILE_BULK_BATCH_SIZE", 2)
+    def test_artifact_bundle_reuses_files_and_metadata(self):
+        other_project = Project.objects.create(name="other")
+        for use_storage in (False, True):
+            with self.subTest(use_storage=use_storage), tempfile.TemporaryDirectory() as tempdir:
+                with override_object_storages(get_test_object_storages(tempdir, use_for_write=use_storage)):
+                    debug_ids = [str(uuid4()) for _ in range(3)]
+                    manifests = [
+                        {"type": "source", "headers": {"debug-id": str(debug_id)}} for debug_id in debug_ids
+                    ]
+                    existing_contents = f"existing-{use_storage}".encode()
+                    existing_file = File.objects.create(
+                        checksum=sha1(existing_contents, usedforsecurity=False).hexdigest(),
+                        filename="original.js", size=len(existing_contents), data=existing_contents,
+                    )
+                    existing_metadata = FileMetadata.objects.create(
+                        project=self.project, debug_id=debug_ids[0], file_type="source", file=existing_file, data="{}",
+                    )
+                    shared_contents = f"shared-{use_storage}".encode()
+                    files = {
+                        "first.js": (shared_contents, manifests[0]),
+                        "duplicate-mapping.js": (f"different-{use_storage}".encode(), manifests[0]),
+                        "shared.js": (shared_contents, manifests[1]),
+                        "existing.js": (existing_contents, manifests[2]),
+                        "no-debug-id.js": (f"no-debug-id-{use_storage}".encode(), {"type": "source"}),
+                    }
+                    checksum = self.create_artifact_bundle(files)
+                    for _ in range(2):
+                        with self.assertLogs("bugsink.api", level="WARNING"):
+                            process_artifact_bundle(checksum, [checksum], [self.project.id, other_project.id])
+
+                        shared_file = File.objects.get(
+                            checksum=sha1(shared_contents, usedforsecurity=False).hexdigest())
+                        self.assertEqual("first.js", shared_file.filename)
+                        self.assertEqual("local" if use_storage else None, shared_file.storage_backend)
+                        expected = {
+                            (self.project.id, debug_ids[0]): existing_file.id,
+                            (other_project.id, debug_ids[0]): shared_file.id,
+                            (self.project.id, debug_ids[1]): shared_file.id,
+                            (other_project.id, debug_ids[1]): shared_file.id,
+                            (self.project.id, debug_ids[2]): existing_file.id,
+                            (other_project.id, debug_ids[2]): existing_file.id,
+                        }
+                        metadata = FileMetadata.objects.filter(debug_id__in=debug_ids)
+                        self.assertEqual(expected, {
+                            (project_id, debug_id): file_id
+                            for project_id, debug_id, file_id in metadata.values_list(
+                                "project_id", "debug_id", "file_id")
+                        })
+                        self.assertEqual(
+                            existing_metadata.id, metadata.get(project=self.project, debug_id=debug_ids[0]).id)
+                        for contents, manifest_entry in files.values():
+                            file = File.objects.get(checksum=sha1(contents, usedforsecurity=False).hexdigest())
+                            self.assertEqual(contents, file.get_raw_data())
+                        existing_file.refresh_from_db()
+                        self.assertEqual("original.js", existing_file.filename)
+                        self.assertIsNone(existing_file.storage_backend)
+
+    def test_artifact_bundle_reupload_renews_file_retention(self):
+        for use_storage in (False, True):
+            with self.subTest(use_storage=use_storage), tempfile.TemporaryDirectory() as tempdir:
+                with override_object_storages(get_test_object_storages(tempdir, use_for_write=use_storage)):
+                    contents = f"reuploaded-{use_storage}".encode()
+                    debug_id = uuid4()
+                    checksum = self.create_artifact_bundle({
+                        "source.js": (contents, {"type": "source", "headers": {"debug-id": str(debug_id)}}),
+                    })
+                    process_artifact_bundle(checksum, [checksum], [self.project.id])
+                    metadata = FileMetadata.objects.get(project=self.project, debug_id=debug_id)
+                    file = metadata.file
+                    old = timezone.now() - timedelta(days=91)
+                    File.objects.filter(id=file.id).update(accessed_at=old)
+                    stale_file = File.objects.create(
+                        checksum=sha1(f"stale-{use_storage}".encode(), usedforsecurity=False).hexdigest(),
+                        filename="stale.js", size=5, data=b"stale",
+                    )
+                    File.objects.filter(id=stale_file.id).update(accessed_at=old)
+
+                    reuploaded_at = timezone.now()
+                    process_artifact_bundle(checksum, [checksum], [self.project.id])
+                    vacuum_files_sync(file_max_days=90)
+
+                    renewed = File.objects.get(id=file.id)
+                    self.assertGreaterEqual(renewed.accessed_at, reuploaded_at)
+                    self.assertEqual(file.created_at, renewed.created_at)
+                    self.assertEqual(contents, renewed.get_raw_data())
+                    self.assertTrue(FileMetadata.objects.filter(id=metadata.id, file=renewed).exists())
+                    self.assertFalse(File.objects.filter(id=stale_file.id).exists())
+
+    def test_artifact_bundle_queries_do_not_grow_per_file(self):
+        for use_storage in (False, True):
+            with self.subTest(use_storage=use_storage), tempfile.TemporaryDirectory() as tempdir:
+                with override_object_storages(get_test_object_storages(tempdir, use_for_write=use_storage)):
+                    query_counts = []
+                    for count in (5, 25, 65):
+                        files = {
+                            f"{i}.js": (
+                                f"contents-{use_storage}-{count}-{i}".encode(),
+                                {"type": "source", "headers": {"debug-id": str(uuid4())}},
+                            )
+                            for i in range(count)
+                        }
+                        checksum = self.create_artifact_bundle(files)
+                        with CaptureQueriesContext(connection) as queries:
+                            process_artifact_bundle(checksum, [checksum], [self.project.id])
+                        query_counts.append(len(queries))
+                    self.assertEqual(query_counts[0], query_counts[1])
+                    self.assertGreater(query_counts[2], query_counts[1])
+
+    @patch("files.tasks.FILE_BULK_MAX_BYTES", 4096)
+    def test_artifact_bundle_byte_batches_only_apply_to_db_contents(self):
+        for use_storage in (False, True):
+            with self.subTest(use_storage=use_storage), tempfile.TemporaryDirectory() as tempdir:
+                with override_object_storages(get_test_object_storages(tempdir, use_for_write=use_storage)):
+                    query_counts = []
+                    for size in (100, 3000, 5000):
+                        files = {
+                            f"{i}.js": (
+                                f"contents-{use_storage}-{size}-{i}".encode().ljust(size, b"x"),
+                                {"type": "source", "headers": {"debug-id": str(uuid4())}},
+                            )
+                            for i in range(4)
+                        }
+                        checksum = self.create_artifact_bundle(files)
+                        with CaptureQueriesContext(connection) as queries:
+                            process_artifact_bundle(checksum, [checksum], [self.project.id])
+                        query_counts.append(len(queries))
+                        for contents, manifest_entry in files.values():
+                            file = File.objects.get(checksum=sha1(contents, usedforsecurity=False).hexdigest())
+                            self.assertEqual(contents, file.get_raw_data())
+                    if use_storage:
+                        self.assertEqual([query_counts[0]] * 3, query_counts)
+                    else:
+                        self.assertGreater(query_counts[1], query_counts[0])
+                        self.assertEqual(query_counts[1], query_counts[2])
+
+    @patch("files.tasks.FILE_BULK_BATCH_SIZE", 1)
+    def test_artifact_bundle_metadata_failure_rolls_back_all_extracted_files(self):
+        checksum = self.create_artifact_bundle({
+            "valid.js": (b"valid", {"type": "source", "headers": {"debug-id": str(uuid4())}}),
+            "invalid.js": (b"invalid", {"type": "source", "headers": {"debug-id": "invalid"}}),
+        })
+        with self.assertRaises(ValueError):
+            process_artifact_bundle(checksum, [checksum], [self.project.id])
+        self.assertFalse(FileMetadata.objects.exists())
+        self.assertEqual([checksum], list(File.objects.values_list("checksum", flat=True)))
+
+    def test_artifact_bundle_closes_and_cleans_up_temp_files(self):
+        named_temporary_file = tempfile.NamedTemporaryFile
+        for invalid in (False, True):
+            with self.subTest(invalid=invalid):
+                temp_files = []
+
+                def create_temp_file(*args, **kwargs):
+                    self.assertTrue(all(file.closed for file in temp_files))
+                    file = named_temporary_file(*args, **kwargs)
+                    temp_files.append(file)
+                    return file
+
+                checksum = self.create_artifact_bundle({
+                    f"{i}.js": (
+                        f"contents-{invalid}-{i}".encode(),
+                        {"type": "source", "headers": {"debug-id": (
+                            "invalid" if invalid and i == 2 else str(uuid4()))}},
+                    )
+                    for i in range(3)
+                })
+                with patch("files.tasks.tempfile.NamedTemporaryFile", side_effect=create_temp_file):
+                    if invalid:
+                        with self.assertRaises(ValueError):
+                            process_artifact_bundle(checksum, [checksum], [self.project.id])
+                    else:
+                        process_artifact_bundle(checksum, [checksum], [self.project.id])
+                self.assertEqual(3, len(temp_files))
+                self.assertTrue(all(file.closed for file in temp_files))
+                self.assertFalse(any(os.path.exists(file.name) for file in temp_files))
+
+    def test_artifact_bundle_scans_debug_ids_outside_the_write_transaction(self):
+        debug_id, other_debug_id = uuid4(), uuid4()
+        contents = f'e._sentryDebugIds["stack"] = "{other_debug_id}";'.encode()
+        checksum = self.create_artifact_bundle({
+            "app.min.js": (contents, {"type": "minified_source", "headers": {"debug-id": str(debug_id)}}),
+        })
+
+        def scan(local_file):
+            self.assertFalse(connection.in_atomic_block)
+            return find_in_code_debug_ids(local_file)
+
+        with patch("files.tasks.find_in_code_debug_ids", side_effect=scan):
+            with self.assertLogs("bugsink.api", level="WARNING") as logs:
+                process_artifact_bundle(checksum, [checksum], [self.project.id])
+        self.assertIn(f"Uploaded as {debug_id}, but also found: {other_debug_id}.", logs.output[0])
+        metadata = FileMetadata.objects.get(project=self.project, debug_id=debug_id, file_type="minified_source")
+        self.assertEqual(contents, metadata.file.get_raw_data())
+
+    def test_artifact_bundle_rejects_overlong_file_type(self):
+        checksum = self.create_artifact_bundle({
+            "source.js": (b"contents", {"type": "x" * 256, "headers": {"debug-id": str(uuid4())}}),
+        })
+        with self.assertRaisesMessage(ValueError, "Artifact file type is too long"):
+            process_artifact_bundle(checksum, [checksum], [self.project.id])
+        self.assertFalse(FileMetadata.objects.exists())
 
     def test_artifact_bundle_rejects_bzip2_manifest(self):
         bundle = BytesIO()
@@ -754,34 +1052,28 @@ class FilesTests(TransactionTestCase):
                 self.assertTrue(File.objects.filter(checksum=checksum).exists())
                 self.assertTrue(Path(tempdir, checksum).exists())
 
-    def test_uuid_behavior_of_django(self):
-        # test to check Django is doing the thing of converting various UUID-like things on "both sides" before
-        # comparing. "this probably shouldn't be necessary" to test, but I'd rather have a test that proves it works
-        # than to have to reason about it. Context: https://github.com/bugsink/bugsink/issues/105
+    def test_artifact_debug_ids_are_normalized_for_upload_and_lookup(self):
+        debug_id = "abcdefab-1234-5678-1234-567812345678"
+        bundle = BytesIO()
+        with ZipFile(bundle, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"files": {
+                "app.js.map": {"type": "source_map", "headers": {"debug-id": debug_id.replace("-", "").upper()}},
+            }}))
+            zf.writestr("app.js.map", "{}")
+        data = bundle.getvalue()
+        checksum = sha1(data, usedforsecurity=False).hexdigest()
+        Chunk.objects.create(checksum=checksum, size=len(data), data=data)
+        process_artifact_bundle(checksum, [checksum], [self.project.pk])
 
-        uuids = [
-            "12345678123456781234567812345678",  # uuid_str_no_dashes
-            "12345678-1234-5678-1234-567812345678",  # uuid_str_with_dashes
-            UUID("12345678-1234-5678-1234-567812345678"),  # uuid_object
-        ]
-
-        file = File.objects.create(size=0)
-        for create_with in uuids:
-            FileMetadata.objects.all().delete()  # clean up before each test
-            FileMetadata.objects.create(
-                project=self.project,
-                debug_id=create_with,
-                file_type="source_map",
-                file=file,
-            )
-
-            for test_with in uuids:
-                fms = FileMetadata.objects.filter(debug_id__in=[test_with])
-                self.assertEqual(1, fms.count())
+        self.assertEqual(debug_id, FileMetadata.objects.get().debug_id)
+        event_data = {"debug_meta": {"images": [{
+            "type": "sourcemap", "debug_id": debug_id.upper(), "code_file": "app.js",
+        }]}}
+        self.assertEqual([("app.js", f"{debug_id}  (uploaded)")], get_sourcemap_images(event_data, self.project))
 
     def test_get_file_metadata_for_debug_ids_only_uses_the_requested_project(self):
-        scoped_debug_id = uuid4()
-        other_debug_id = uuid4()
+        scoped_debug_id = str(uuid4())
+        other_debug_id = str(uuid4())
         other_project = Project.objects.create(name="other")
         file = File.objects.create(checksum="a" * 40, filename="scoped.js.map", size=0)
         other_file = File.objects.create(checksum="b" * 40, filename="other.js.map", size=0)
@@ -806,30 +1098,27 @@ class FilesTests(TransactionTestCase):
 
     @patch("files.tasks.extract_dif_kind")
     def test_difs_assemble_stores_project_scoped_metadata(self, mock_extract_dif_kind):
-        debug_id = uuid4()
-        data = b"debug"
-        checksum = sha1(data, usedforsecurity=False).hexdigest()
-        Chunk.objects.create(checksum=checksum, size=len(data), data=data)
+        files = {}
+        for name in ("debug-file", "other-debug-file"):
+            data = name.encode()
+            checksum = sha1(data, usedforsecurity=False).hexdigest()
+            Chunk.objects.create(checksum=checksum, size=len(data), data=data)
+            files[checksum] = {"chunks": [checksum], "debug_id": str(uuid4()), "name": name}
         mock_extract_dif_kind.return_value = "dbg"
 
         with bugsink_override_settings(FEATURE_MINIDUMPS=True):
             response = self.client.post(
                 f"/api/0/projects/anyorg/{self.project.slug}/files/difs/assemble/",
-                json.dumps({
-                    checksum: {
-                        "chunks": [checksum],
-                        "debug_id": str(debug_id),
-                        "name": "debug-file",
-                    },
-                }),
+                json.dumps(files),
                 content_type="application/json",
                 headers=self.token_headers,
             )
 
         self.assertEqual(200, response.status_code)
-        metadata = FileMetadata.objects.get(debug_id=debug_id, file_type="dbg")
-        self.assertEqual(self.project, metadata.project)
-        self.assertEqual("debug-file", metadata.file.filename)
+        for info in files.values():
+            metadata = FileMetadata.objects.get(debug_id=info["debug_id"], file_type="dbg")
+            self.assertEqual(self.project, metadata.project)
+            self.assertEqual(info["name"], metadata.file.filename)
 
     def test_difs_assemble_source_bundle(self):
         debug_id = uuid4()
@@ -1181,8 +1470,7 @@ class EnterContextMixin:
 
 
 class SentryCLITest(EnterContextMixin, LiveServerTestCase):
-    # Test that the _actual_ sentry-cli tool can upload files to our chunk-upload endpoint, and that the files are
-    # correctly assembled and processed.
+    # Test uploads with the actual Rust sentry-cli and JavaScript sentry client, including assembly and metadata.
 
     def setUp(self):
         super().setUp()
@@ -1190,8 +1478,8 @@ class SentryCLITest(EnterContextMixin, LiveServerTestCase):
         self.token = auth.token
         self.project = Project.objects.create(name="test")
 
-        # sentry-cli asks _us_ for our own URL...
-        self.enterContext(bugsink_override_settings(BASE_URL=self.live_server_url))
+        self.enterContext(bugsink_override_settings(
+            BASE_URL="http://unreachable.invalid", UPLOAD_BASE_URL=self.live_server_url))
 
         # propagate exceptions so that we get the errors "from inside the server" instead of just sentry-cli reporting
         # about a 500 error (the setting just makes it end up on the output, it does not actually "escape" in such a
@@ -1264,7 +1552,7 @@ class SentryCLITest(EnterContextMixin, LiveServerTestCase):
         self.assertTrue(File.objects.filter(filename__endswith=".zip").exists())
 
         self.assertEqual(
-            UUID(debug_id),
+            str(UUID(debug_id)),
             FileMetadata.objects.get(file__filename="captureException.js.map").debug_id)
         self.assertEqual(self.project, FileMetadata.objects.get(file__filename="captureException.js.map").project)
 
@@ -1310,6 +1598,43 @@ class SentryCLITest(EnterContextMixin, LiveServerTestCase):
                 .values_list("project", flat=True)
             ),
         )
+
+    @tag("non-python-deps")
+    def test_sentry_js_upload(self):
+        node = shutil.which("node")
+        sentry = shutil.which("sentry")
+        identity = shutil.which("identity-sourcemap")
+        assert node and sentry, "Install Node.js and the JavaScript sentry client as described in CONTRIBUTING.md"
+        assert identity, "identity-sourcemap not found on PATH (pip install ecma426)"
+
+        js_path = Path(self.tempdir) / "captureException.js"
+        map_path = js_path.with_suffix(".js.map")
+        js_path.write_text(MINIMAL_JS, encoding="utf-8")
+        self._run([identity, str(js_path)])
+
+        # Use the same SDK entry point as @sentry/bundler-plugins, rather than the Rust CLI wrapper.
+        sdk_path = Path(sentry).resolve().with_name("index.cjs")
+        self._run([node, "--eval", """
+            const { createSentrySDK } = require(process.argv[1]);
+            const sdk = createSentrySDK({
+                url: process.argv[2], org: 'bugsinkhasnoorgs', project: process.argv[3],
+                token: process.env.SENTRY_AUTH_TOKEN,
+            });
+            (async () => {
+                await sdk.sourcemap.inject({ directory: process.cwd() });
+                await sdk.sourcemap.upload({ directory: process.cwd() });
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+        """, str(sdk_path), self.live_server_url, self.project.slug])
+
+        sourcemap = json.loads(map_path.read_text(encoding="utf-8"))
+        debug_id = sourcemap.get("debugId") or sourcemap.get("debug_id")
+        self.assertIsNotNone(debug_id)
+        self.assertEqual(3, File.objects.count())
+        self.assertTrue(File.objects.filter(filename="captureException.js").exists())
+        self.assertTrue(File.objects.filter(filename__endswith=".zip").exists())
+        metadata = FileMetadata.objects.get(file__filename="captureException.js.map")
+        self.assertEqual(str(UUID(debug_id)), metadata.debug_id)
+        self.assertEqual(self.project, metadata.project)
 
 
 MINIMAL_JS = """\

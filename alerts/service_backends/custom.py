@@ -10,7 +10,7 @@ from issues.models import Issue
 from issues.serializers import IssueSerializer
 from snappea.decorators import shared_task
 
-from .base import BaseWebhookBackend
+from .base import BaseWebhookBackend, load_service_config
 from .webhook_security import validate_webhook_url
 
 
@@ -38,13 +38,16 @@ class CustomBackendForm(forms.Form):
         return webhook_url
 
 
-def _store_failure_info(service_config_id, exception, response=None):
+def _store_failure_info(service_config_id, settings_used, exception, response=None):
     """Store failure information in the MessagingServiceConfig with immediate_atomic"""
     from alerts.models import MessagingServiceConfig
 
     with immediate_atomic(only_if_needed=True):
         try:
             config = MessagingServiceConfig.objects.get(id=service_config_id)
+            # Ignore results from settings that changed while the message was being sent.
+            if json.loads(config.config) != settings_used:
+                return
 
             config.last_failure_timestamp = timezone.now()
             config.last_failure_error_type = type(exception).__name__
@@ -73,13 +76,16 @@ def _store_failure_info(service_config_id, exception, response=None):
             pass
 
 
-def _store_success_info(service_config_id):
+def _store_success_info(service_config_id, settings_used):
     """Clear failure information on successful operation"""
     from alerts.models import MessagingServiceConfig
 
     with immediate_atomic(only_if_needed=True):
         try:
             config = MessagingServiceConfig.objects.get(id=service_config_id)
+            # Ignore results from settings that changed while the message was being sent.
+            if json.loads(config.config) != settings_used:
+                return
             config.clear_failure_status()
             config.save()
         except MessagingServiceConfig.DoesNotExist:
@@ -88,7 +94,12 @@ def _store_success_info(service_config_id):
 
 
 @shared_task
-def custom_backend_send_test_message(webhook_url, project_name, display_name, service_config_id):
+def custom_backend_send_test_message(project_name, display_name, service_config_id):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return  # the service was removed after this task was queued
+    webhook_url = config["webhook_url"]
+
     data = {
         "id": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
         "friendly_id": "TEST-1",
@@ -124,20 +135,25 @@ def custom_backend_send_test_message(webhook_url, project_name, display_name, se
 
         result.raise_for_status()
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, "response", None)
-        _store_failure_info(service_config_id, e, response)
+        _store_failure_info(service_config_id, config, e, response)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e)
+        _store_failure_info(service_config_id, config, e)
 
 
 @shared_task
 def custom_backend_send_alert(
-    webhook_url, issue_id, state_description, alert_article, alert_reason, service_config_id, unmute_reason=None,
-    milestone_reason=None, environment=None
+    issue_id, state_description, alert_article, alert_reason, service_config_id, unmute_reason=None,
+        milestone_reason=None, environment=None
 ):
+    config = load_service_config(service_config_id)
+    if config is None:
+        return  # the service was removed after this task was queued
+    webhook_url = config["webhook_url"]
+
     issue = Issue.objects.get(id=issue_id)
 
     # Deliberately mirror the canonical issue API; a test keeps the test-message fields aligned with this payload.
@@ -167,13 +183,13 @@ def custom_backend_send_alert(
 
         result.raise_for_status()
 
-        _store_success_info(service_config_id)
+        _store_success_info(service_config_id, config)
     except requests.RequestException as e:
         response = getattr(e, "response", None)
-        _store_failure_info(service_config_id, e, response)
+        _store_failure_info(service_config_id, config, e, response)
 
     except Exception as e:
-        _store_failure_info(service_config_id, e)
+        _store_failure_info(service_config_id, config, e)
 
 
 class CustomBackend(BaseWebhookBackend):
@@ -185,18 +201,14 @@ class CustomBackend(BaseWebhookBackend):
         return CustomBackendForm
 
     def send_test_message(self):
-        config = json.loads(self.service_config.config)
         custom_backend_send_test_message.delay(
-            config["webhook_url"],
             self.service_config.project.name,
             self.service_config.display_name,
             self.service_config.id,
         )
 
     def send_alert(self, issue_id, state_description, alert_article, alert_reason, **kwargs):
-        config = json.loads(self.service_config.config)
         custom_backend_send_alert.delay(
-            config["webhook_url"],
             issue_id,
             state_description,
             alert_article,

@@ -15,6 +15,7 @@ from users.models import EmailVerification
 from bugsink.app_settings import get_settings, CB_ANYBODY, CB_ADMINS, CB_MEMBERS
 from bugsink.decorators import login_exempt, atomic_for_request_method
 from bugsink.invite_links import email_not_sent_invite_link_notice, manual_invite_link_notice
+from bugsink.transaction import delay_on_commit, immediate_atomic
 from bugsink.utils import email_backend_delivers_mail
 
 from .models import (
@@ -210,12 +211,12 @@ def _render_team_members(request, team, invite_link_notice=None):
 def _send_team_invite_email(user, team_pk):
     """Send an email to a user inviting them to a team; (for new users this includes the email-verification link)"""
     if user.is_active:
-        send_team_invite_email.delay(user.email, team_pk)
+        delay_on_commit(send_team_invite_email, user.email, team_pk)
     else:
         # this happens for new (in this view) users, but also for users who have been invited before but have
         # not yet accepted the invite. In the latter case, we just send a fresh email
         verification = EmailVerification.objects.create(user=user, email=user.username)
-        send_team_invite_email_new_user.delay(user.email, team_pk, verification.token)
+        delay_on_commit(send_team_invite_email_new_user, user.email, team_pk, verification.token)
 
 
 def _create_team_invite_link(user, team_pk, create_account_setup_link):
@@ -256,11 +257,17 @@ def team_members_invite(request, team_pk):
             user, user_created = User.objects.get_or_create(
                 email=email, defaults={'username': email, 'is_active': False})
 
+            was_deactivated = user.is_deactivated
+            if was_deactivated:
+                user.is_deactivated = False
+                user.save(update_fields=["is_deactivated"])
+
             if email_backend_delivers_mail():
                 _send_team_invite_email(user, team_pk)
                 invite_link = None
             else:
-                invite_link = _create_team_invite_link(user, team_pk, create_account_setup_link=user_created)
+                invite_link = _create_team_invite_link(
+                    user, team_pk, create_account_setup_link=user_created or was_deactivated)
 
             _, membership_created = TeamMembership.objects.get_or_create(team=team, user=user, defaults={
                 'role': form.cleaned_data['role'],
@@ -349,26 +356,30 @@ def team_member_settings(request, team_pk, user_pk):
     })
 
 
-@atomic_for_request_method
+@immediate_atomic()
 @login_exempt  # no login is required, the token is what identifies the user
 def team_members_accept_new_user(request, team_pk, token):
     # There is a lot of overlap with the email-verification flow here; security-wise we make the same assumptions as we
     # do over there, namely: access to email implies control over the account. This is also the reason we reuse that
     # app's `EmailVerification` model.
 
-    # clean up expired tokens; doing this on every request is just fine, it saves us from having to run a cron
-    # job-like thing
-    EmailVerification.objects.filter(
-        created_at__lt=timezone.now() - timedelta(
-            seconds=get_settings().USER_REGISTRATION_VERIFY_EMAIL_EXPIRY)).delete()
+    cutoff = timezone.now() - timedelta(seconds=get_settings().USER_REGISTRATION_VERIFY_EMAIL_EXPIRY)
+    if request.method == 'POST':
+        # clean up expired tokens; doing this on POST requests is just fine, it saves us from having to run a cron
+        # job-like thing
+        EmailVerification.objects.filter(created_at__lt=cutoff).delete()
 
     try:
-        verification = EmailVerification.objects.get(token=token)
+        verification = EmailVerification.objects.get(
+            token=token, email=models.F("user__username"), created_at__gte=cutoff)
     except EmailVerification.DoesNotExist:
         # good enough (though a special page might be prettier)
         raise Http404("Invalid or expired token")
 
     user = verification.user
+    if user.is_deactivated:
+        raise Http404("This account has been deactivated.")
+
     if not user.has_usable_password() or not user.is_active:
         # NOTE: we make the had assumption here that users without a password can self-upgrade to become users with a
         # password. In the future (e.g. LDAP) this may not be what we want, and we'll have to implement a separate field
@@ -389,6 +400,7 @@ def team_members_accept_new_user(request, team_pk, token):
     # you've clicked on is for a different user than the one you're logged in as.
     if request.user.is_authenticated and request.user != user:
         logout(request)
+        return redirect(reverse("login"))  # not perfect (not to the accept page) but at least not so confusing
 
     # In this case, we clean up the no-longer-required verification object (we make somewhat of an exception to the
     # "don't change stuff on GET" rule, because it's immaterial here).
